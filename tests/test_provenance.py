@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ class ProvenanceTests(unittest.TestCase):
                 "-c",
                 "user.name=Example",
                 "-c",
-                "user.email=test@example.org",
+                "user.email=798132+example@users.noreply.github.com",
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
@@ -31,6 +32,7 @@ class ProvenanceTests(unittest.TestCase):
             ],
             check=True,
             capture_output=True,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
         )
 
     def test_clean_repo(self):
@@ -40,6 +42,28 @@ class ProvenanceTests(unittest.TestCase):
         self.git("add", "README.md")
         self.git("commit", "-m", "Initial example")
         self.assertEqual(scan_repository(self.root), [])
+
+    def test_commit_email_allowlist(self):
+        self.git("init")
+        public = "bryan@ctrlshift.engineering"
+        private = "personal@example.com"
+        for author, committer, role in [
+            (public, public, None),
+            (private, public, "author"),
+            (public, private, "committer"),
+        ]:
+            with self.subTest(role=role):
+                self.git(
+                    "-c", f"user.email={committer}", "commit", "--allow-empty",
+                    f"--author=Example <{author}>", "-m", "Example",
+                )
+                findings = scan_repository(self.root)
+                if role is None:
+                    self.assertEqual(findings, [])
+                else:
+                    self.assertTrue(any(hit.endswith(f": {role} email") for hit in findings))
+                    self.assertFalse(any(private in hit for hit in findings))
+        self.assertEqual(scan_repository(self.root, scan_commits=False), [])
 
     def test_self_test(self):
         run_self_test()
@@ -86,6 +110,9 @@ class ProvenanceTests(unittest.TestCase):
             "op" + "://example",
             "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
             "api_" + 'key = "secretvalue123"',
+            "api_" + 'key: str = "synthetic1234"',
+            "def f(to" + 'ken: str = "synthetic1234") -> None: ...',
+            '{"to' + 'ken": "MyToken"}',
             "pass" + "word=p4ssword!",
             "gh" + "p_" + "a" * 24,
             "sk" + "-" + "a" * 24,
@@ -96,8 +123,13 @@ class ProvenanceTests(unittest.TestCase):
             "23 " + "South Example St.",
             "12 " + "Example Road",
             "9 " + "W. 3rd Ave.",
+            "123 " + "MAIN ST",
+            "9 " + "w. 3rd ave.",
             "Columbus, OH " + "43215",
+            "Columbus, OH " + "12345.",
             "OH " + "12345-6789",
+            "/Users" + "/demo-user/project",
+            "/home" + "/example.name/work",
         ]:
             path = self.root / "sample.txt"
             path.write_text(text, encoding="utf-8")
@@ -108,11 +140,17 @@ class ProvenanceTests(unittest.TestCase):
         sample = self.root / "sample.txt"
         for text in [
             "44100 Hz, 48000 Hz, 96000 Hz",
+            "OH 44100.5",
+            "m4a files, m4b books, m4v video, m3u playlist",
+            "i2c bus, i2s audio, A7M chord",
             '{"start_tick": 15360}',
             "start_tick = 12345",
             "a4 c3 e2 A#4 Bb3",
             "The 3 lines drive the layout. Use 1 more way to run it.",
             "2 notes in place",
+            "1\nway",
+            "1 Main\nStreet",
+            'def f(token: "MyToken") -> None: ...',
             "def login(password: str) -> None: ...",
             "token: int",
             "secret: Optional[str]",
@@ -127,7 +165,8 @@ class ProvenanceTests(unittest.TestCase):
     def test_fleet_and_track_references(self):
         sample = self.root / "sample.json"
         host = "m" + "2x"
-        track = Path("..", "nyc-music", "tracks", "demo", "03-logic", "arrangement.mid")
+        private = "nyc-" + "music"
+        track = Path("..", private, "tracks", "demo", "03-logic", "arrangement.mid")
         for text in [
             host,
             f"ssh {host}",
@@ -136,6 +175,13 @@ class ProvenanceTests(unittest.TestCase):
             "i" + "2x",
             json.dumps({"source": track.as_posix()}),
             "../nyc-" + "music/demo",
+            private,
+            f"`{private}`",
+            f"source={private}/",
+            "`tracks" + "/song.mid`",
+            "source=tracks" + "/demo",
+            "tracks" + "/",
+            "tracks" + "\\demo",
             "tracks" + "/demo/file",
             "02-midi-clean" + "/demo",
             "03-logic" + "/demo",

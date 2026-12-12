@@ -132,7 +132,10 @@ def save_ops(path: str | Path, ops: Iterable[EditOp]) -> None:
 
 
 def append_op(path: str | Path, op: EditOp) -> None:
-    """Append one record. Each log has one writer."""
+    """Append one record to a single-writer log, validating only the op schema.
+
+    Call EditSession.apply() first to validate the op against the current state.
+    """
     record = _record(op)
     with Path(path).open("a+b") as target:
         if target.tell():
