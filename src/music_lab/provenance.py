@@ -1,0 +1,211 @@
+"""Check public source, including staged blobs and reachable Git history."""
+
+import os
+import re
+import subprocess
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+
+# Keep detection strings out of public examples and test fixtures.
+_VENDOR = "su" + "no"
+_RAW = f"01-{_VENDOR}-raw"
+_TRACK_DIRS = (_RAW, "02-midi-clean", "03-logic", "04-exports")
+_PRIVATE = {"tracks", *_TRACK_DIRS}
+_EXCLUSIONS = {name + "/" for name in _PRIVATE}
+_MEDIA = (".wav", ".mp3", ".m4a", ".flac", ".aif", ".aiff", ".ogg", ".mid", ".midi")
+_GENERATED = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".DS_Store",
+}
+_RULES = {
+    "generation reference": re.compile(_VENDOR, re.IGNORECASE),
+    "internal reference": re.compile(
+        r"tail[0-9a-f]{6,}|\.ts\.net\b|(?:forge|pages)\.tail|op" + r"://"
+        # A file extension such as .m4a is not a hostname.
+        r"|(?<!\.)\b[mai]\d+[a-z]\b",
+        re.IGNORECASE,
+    ),
+    "private track path": re.compile(
+        r"""(?:^|[\s"'(/\\])(?:nyc-music|tracks[/\\][\w.-]+|"""
+        + "|".join(_TRACK_DIRS)
+        + r""")[/\\]|[^\s"'*/\\]\.logicx\b""",
+        re.IGNORECASE,
+    ),
+    "private key": re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE),
+    "credential": re.compile(
+        r"""\b(?:api[_-]?key|access[_-]?key|token|secret|password|passwd)["']?[ \t]*[:=][ \t]*"""
+        # Quoted literals or long bare values with digits or punctuation.
+        r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|(?=[a-z_]*[\d!@#$%+=/-])[\w!@#$%+=/-]{8,})"""
+        r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA)[\w-]{12,}"
+        r"|authorization:\s*bearer\s+\S+|://[^/\s:@]+:[^/\s@]+@",
+        re.IGNORECASE,
+    ),
+    "ZIP code": re.compile(
+        r"\b(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|"
+        r"MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|"
+        r"WV|WI|WY|DC),?[ \t]+\d{5}(?:-\d{4})?(?![.\w])"
+    ),
+    "street address": re.compile(
+        r"\b\d{1,6}[A-Za-z]?[ \t]+(?:[NSEW]\.?[ \t]+)?"
+        r"(?:(?:[A-Z][A-Za-z0-9'.-]*|\d+(?:st|nd|rd|th))[ \t]+){1,4}"
+        r"(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|"
+        r"Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace|Trl|Trail|Hwy|Highway)\b\.?"
+    ),
+}
+_LFS = re.compile(r"(?:^|\s)(?:filter|diff|merge)=lfs(?:\s|$)", re.IGNORECASE)
+_EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55\ufe0f\u20e3]")
+
+
+def _matches(text: str) -> list[str]:
+    return [label for label, pattern in _RULES.items() if pattern.search(text)]
+
+
+def _path_checks(path: PurePosixPath) -> list[str]:
+    parts = [part.casefold() for part in path.parts]
+    if any(part in _PRIVATE or part.endswith(".logicx") for part in parts):
+        return ["quarantined path"]
+    if parts[-1].endswith(_MEDIA):
+        return ["audio or MIDI file"]
+    if parts[-1].startswith(".env") or parts[-1] in {"auth.json", "id_rsa", "id_ed25519"}:
+        return ["credential file"]
+    return _matches(str(path))
+
+
+def _content_checks(path: PurePosixPath, data: bytes) -> list[str]:
+    if b"\x00" in data or data.startswith((b"MThd", b"RIFF", b"fLaC", b"OggS", b"ID3")):
+        return ["binary or media content"]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ["non-UTF-8 content"]
+    if path.name == ".gitignore":
+        # Allow only the exact directory exclusion, never an asset reference.
+        text = "\n".join(line for line in text.splitlines() if line not in _EXCLUSIONS)
+    findings = _matches(text)
+    if path.name == ".gitattributes" and _LFS.search(text):
+        findings.append("Git LFS rule")
+    if text.startswith("version https://git-lfs.github.com/spec/"):
+        findings.append("Git LFS pointer")
+    if path.suffix.lower() in {".md", ".markdown", ".mdx"} and _EMOJI.search(text):
+        findings.append("emoji in Markdown")
+    return findings
+
+
+def _walk_error(error: OSError) -> None:
+    raise error
+
+
+def _worktree(root: Path) -> list[str]:
+    findings: list[str] = []
+    for directory, dirs, files in os.walk(root, onerror=_walk_error):
+        for name in sorted(dirs + files):
+            file = Path(directory) / name
+            is_dir = name in dirs
+            if name in _GENERATED:
+                if is_dir:
+                    dirs.remove(name)
+                continue
+            path = PurePosixPath(file.relative_to(root))
+            problems = _path_checks(path)
+            if file.is_symlink():
+                problems.append("symbolic link")
+            if is_dir and problems:
+                dirs.remove(name)
+            if not is_dir and not problems:
+                if file.is_file():
+                    problems = _content_checks(path, file.read_bytes())
+                else:
+                    problems.append("non-regular file")
+            findings.extend(f"{path}: {problem}" for problem in problems)
+    return findings
+
+
+def _git(root: Path, *args: str) -> bytes:
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(root), *args], check=False, capture_output=True
+    )
+    if result.returncode:
+        raise ValueError(f"could not inspect Git {args[0]}")
+    return result.stdout
+
+
+def _git_checks(root: Path, scan_commits: bool) -> list[str]:
+    findings: list[str] = []
+    seen: set[tuple[str, bytes, bytes]] = set()
+
+    def inspect(source: str, entries: bytes) -> None:
+        for entry in entries.split(b"\0"):
+            if not entry:
+                continue
+            header, raw_path = entry.split(b"\t", 1)
+            mode, middle, last = header.split()
+            oid = middle if source == "index" else last
+            name = raw_path.decode("utf-8")
+            if (name, mode, oid) in seen:
+                continue
+            seen.add((name, mode, oid))
+            path = PurePosixPath(name)
+            problems = _path_checks(path)
+            if mode not in (b"100644", b"100755"):
+                problems.append("non-regular Git entry")
+            if not problems:
+                problems = _content_checks(path, _git(root, "cat-file", "blob", oid.decode()))
+            findings.extend(f"{source} {path}: {problem}" for problem in problems)
+
+    inspect("index", _git(root, "ls-files", "--stage", "-z"))
+    if scan_commits:
+        log = _git(root, "log", "--all", "-z", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B")
+        for record in log.split(b"\0"):
+            if not record:
+                continue
+            commit, metadata = record.decode("utf-8").split("\n", 1)
+            findings.extend(f"{commit}: {problem}" for problem in _matches(metadata))
+            inspect(commit, _git(root, "ls-tree", "-rz", commit))
+    return findings
+
+
+def scan_repository(root: str | Path, scan_commits: bool = True) -> list[str]:
+    """Return violations. Plain directories receive a filesystem scan only."""
+    directory = Path(root).resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError("expected a repository directory")
+    findings = _worktree(directory)
+    if (directory / ".git").exists():
+        findings.extend(_git_checks(directory, scan_commits))
+    return sorted(findings)
+
+
+def run_self_test() -> None:
+    """Exercise the scanner on disposable synthetic data, even under python -O."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        sample = root / "sample.md"
+        sample.write_text(
+            "44100 Hz, 48000 Hz, 96000 Hz, a4 c3 e2\n"
+            '{"start_tick": 15360}\nstart_tick = 12345\n'
+            "The 3 lines drive the layout. Use 1 more way to run it.\n"
+            "2 notes in place\n"
+            "def login(password: str) -> None: ...\nmax_token = limit\ntoken = None",
+            encoding="utf-8",
+        )
+        if scan_repository(root):
+            raise ValueError("scanner rejected clean text")
+        for label, text in {
+            "generation reference": _VENDOR + ".com",
+            "internal reference": "ssh m" + "2x",
+            "private track path": "tracks" + "/demo/notes",
+            "credential": "api_" + 'key = "secretvalue123"',
+            "private key": "-----BEGIN " + "PRIVATE KEY-----",
+            "street address": "12 " + "Example Road",
+            "ZIP code": "Columbus, OH " + "43215",
+            "emoji in Markdown": "\U0001f3b5",
+        }.items():
+            sample.write_text(text, encoding="utf-8")
+            if f"sample.md: {label}" not in scan_repository(root):
+                raise ValueError(f"scanner missed {label}")
