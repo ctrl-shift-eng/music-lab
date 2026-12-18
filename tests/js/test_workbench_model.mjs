@@ -6,7 +6,11 @@ import { test } from "node:test";
 
 import {
   TRANSPORT_KEYS,
+  blockLabels,
   describeSpan,
+  describeSpanDetail,
+  effectCode,
+  fitLabel,
   formatBytes,
   formatPosition,
   holdPieces,
@@ -15,6 +19,7 @@ import {
   meter,
   meterReadout,
   midiOnlyBadge,
+  packLane,
   packSpans,
   padRows,
   scopeBadge,
@@ -172,6 +177,78 @@ test("span descriptions name the effect, group, scope and position", () => {
   assert.equal(scopeBadge(span), "Track: Keys");
   assert.equal(scopeBadge({ scope: "group" }), "Group");
   assert.equal(describeSpan(span, effects, 480, [4, 4]), "Stutter, Melodic, Track: Keys, 2:1:1 to 2:2:1");
+});
+
+test("packLane gives simultaneous live holds and overlapping spans their own rows", () => {
+  const span = (fx_id, start_tick, end_tick) => ({ fx_id, start_tick, end_tick });
+  const hold = (effect, startTick, endTick) => ({ group: "melodic", effect, startTick, endTick, recording: false });
+  const recorded = [span("a", 0, 480), span("b", 240, 720), span("c", 960, 1200)];
+  const live = [hold("mel_stutter", 600, 900), hold("mel_octave_down", 620, 900), hold("mel_mute", 1300, 1400)];
+  const lane = packLane(recorded, live);
+  // Recorded spans keep the rows packSpans gives them.
+  assert.deepEqual(
+    lane.placed.map((p) => [p.span.fx_id, p.row]),
+    packSpans(recorded).placed.map((p) => [p.span.fx_id, p.row]),
+  );
+  assert.deepEqual(
+    lane.live.map((p) => [p.hold.effect, p.row]),
+    [
+      ["mel_stutter", 2],
+      ["mel_octave_down", 3],
+      ["mel_mute", 2],
+    ],
+  );
+  assert.equal(lane.rows, 4);
+  // No two blocks on one row overlap in time.
+  const blocks = [
+    ...lane.placed.map((p) => ({ row: p.row, start: p.span.start_tick, end: p.span.end_tick })),
+    ...lane.live.map((p) => ({ row: p.row, start: p.hold.startTick, end: p.hold.endTick })),
+  ];
+  for (const a of blocks) {
+    for (const b of blocks) {
+      if (a !== b && a.row === b.row) assert.ok(a.end <= b.start || b.end <= a.start, `${JSON.stringify(a)} overlaps ${JSON.stringify(b)}`);
+    }
+  }
+  // Live holds alone start at row 0; an empty lane still has one row.
+  assert.deepEqual(packLane([], live.slice(0, 2)).live.map((p) => p.row), [0, 1]);
+  assert.deepEqual(packLane([], []), { placed: [], live: [], rows: 1 });
+});
+
+test("timeline labels fall back by measured width and never truncate", () => {
+  const stutter = effects.get("mel_stutter");
+  const chop = effects.get("perc_chop");
+  assert.equal(effectCode(stutter), "M2");
+  assert.equal(effectCode(chop), "P2");
+  const group = { effect: "mel_stutter", scope: "group" };
+  const track = { effect: "perc_chop", scope: "track", track: "Bass" };
+  const live = { effect: "mel_stutter", live: true, recording: true };
+  assert.deepEqual(blockLabels(group, stutter), ["Stutter · Grp", "Stutter", "M2", "#2"]);
+  assert.deepEqual(blockLabels(track, chop), ["Chop · Bass", "Chop", "P2", "#2"]);
+  assert.deepEqual(blockLabels(live, stutter), ["Rec · Stutter", "Stutter", "M2", "#2"]);
+  assert.deepEqual(blockLabels({ ...live, recording: false }, stutter)[0], "Live · Stutter");
+  // A monospace stand-in: 7px per character.
+  const measure = (text) => [...text].length * 7;
+  const labels = blockLabels(group, stutter);
+  assert.equal(fitLabel(labels, 200, measure), "Stutter · Grp");
+  assert.equal(fitLabel(labels, 13 * 7, measure), "Stutter · Grp");
+  assert.equal(fitLabel(labels, 13 * 7 - 1, measure), "Stutter");
+  assert.equal(fitLabel(labels, 30, measure), "M2");
+  assert.equal(fitLabel(labels, 13, measure), "");
+  assert.equal(fitLabel(labels, 0, measure), "");
+  assert.equal(fitLabel(labels, -4, measure), "");
+  // Whatever fits is always a whole candidate, never a cut fragment.
+  for (let width = 0; width < 120; width += 1) {
+    const text = fitLabel(labels, width, measure);
+    assert.ok(text === "" || labels.includes(text), `width ${width} gave ${text}`);
+  }
+});
+
+test("selected-span detail adds the pad slot and tick range", () => {
+  const span = { fx_id: "1", effect: "mel_stutter", group: "melodic", scope: "track", track: "Keys", start_tick: 1920, end_tick: 2400 };
+  assert.equal(
+    describeSpanDetail(span, effects, 480, [4, 4]),
+    "Stutter (M2, slot 2), Melodic, Track: Keys, 2:1:1 to 2:2:1, ticks 1920 to 2400",
+  );
 });
 
 test("render sizes read in B, KB and MB", () => {

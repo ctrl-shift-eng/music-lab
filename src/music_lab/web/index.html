@@ -32,7 +32,7 @@
       </div>
     </div>
     <div class="wb-session" aria-label="Session">
-      <span class="cse-tag cse-tag-outline" id="session-name">Loading</span>
+      <span class="cse-tag cse-tag-outline wb-session-name" id="session-name">Loading</span>
       <span class="cse-caption" id="session-meta">Session not loaded</span>
     </div>
     <div class="wb-actions">
@@ -152,9 +152,26 @@
               <h2 class="wb-heading" id="timeline-title">Timeline</h2>
             </div>
             <div class="wb-legend cse-caption" aria-label="Legend">
-              <span><span class="wb-swatch wb-swatch-mel" aria-hidden="true"></span>Melodic, diagonal</span>
-              <span><span class="wb-swatch wb-swatch-perc" aria-hidden="true"></span>Percussion, vertical</span>
-              <span><span class="wb-swatch wb-swatch-live" aria-hidden="true"></span>Live hold, dashed</span>
+              <span>
+                <svg class="wb-swatch" width="18" height="10" viewBox="0 0 18 10" aria-hidden="true" focusable="false">
+                  <rect class="wb-swatch-fill" x="0" y="0" width="18" height="10"></rect>
+                  <path class="wb-swatch-hatch" stroke="currentColor" stroke-width="1" fill="none" d="M-10 10L0 0M-6 10L4 0M-2 10L8 0M2 10L12 0M6 10L16 0M10 10L20 0M14 10L24 0"></path>
+                  <rect class="wb-swatch-edge" x="0.5" y="0.5" width="17" height="9" stroke="currentColor" stroke-width="1" fill="none"></rect>
+                </svg>Melodic, diagonal
+              </span>
+              <span>
+                <svg class="wb-swatch" width="18" height="10" viewBox="0 0 18 10" aria-hidden="true" focusable="false">
+                  <rect class="wb-swatch-fill" x="0" y="0" width="18" height="10"></rect>
+                  <path class="wb-swatch-hatch" stroke="currentColor" stroke-width="1" fill="none" d="M1.5 0V10M4.5 0V10M7.5 0V10M10.5 0V10M13.5 0V10M16.5 0V10"></path>
+                  <rect class="wb-swatch-edge" x="0.5" y="0.5" width="17" height="9" stroke="currentColor" stroke-width="1" fill="none"></rect>
+                </svg>Percussion, vertical
+              </span>
+              <span>
+                <svg class="wb-swatch" width="18" height="10" viewBox="0 0 18 10" aria-hidden="true" focusable="false">
+                  <rect class="wb-swatch-fill" x="0" y="0" width="18" height="10"></rect>
+                  <rect class="wb-swatch-edge" x="0.5" y="0.5" width="17" height="9" stroke="currentColor" stroke-width="1" stroke-dasharray="4 3" fill="none"></rect>
+                </svg>Live hold, dashed
+              </span>
             </div>
           </header>
           <div class="wb-canvas-wrap">

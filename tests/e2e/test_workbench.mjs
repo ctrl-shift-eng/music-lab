@@ -441,7 +441,7 @@ function monitor(cdp, sessionId, net) {
 async function sampleTheme(page) {
   return page.evaluate(`(() => {
     const canvas = document.getElementById("timeline");
-    const gutter = canvas.clientWidth < 560 ? 76 : 104;
+    const gutter = window.musicLab.timeline.gutter;
     const ctx = canvas.getContext("2d");
     const dpr = canvas.width / canvas.clientWidth;
     const px = ctx.getImageData(Math.round((gutter + 6) * dpr), Math.round(25 * dpr), 1, 1).data;
@@ -706,6 +706,38 @@ async function run(args) {
       await page.waitFor(`!document.querySelector('.wb-span-item[data-fx-id=${JSON.stringify(muteId)}]')`, "span gone from the list");
     });
 
+    await check("timeline: simultaneous live holds take their own rows", async () => {
+      await page.tap("Space");
+      await page.waitFor(`document.getElementById("transport-state").dataset.state === "playing"`, "playing", 15000);
+      await page.key("keyDown", "Digit2");
+      await page.key("keyDown", "Digit6");
+      await sleep(400);
+      const lane = await page.evaluate(`(() => {
+        const t = window.musicLab.timeline;
+        const mel = t.layout().lanes.find((l) => l.group === "melodic");
+        return {
+          live: mel.packed.live.map((p) => p.row),
+          pieces: mel.packed.live.map((p) => [p.row, p.hold.effect, p.hold.startTick, p.hold.endTick]),
+          recorded: mel.packed.placed.map((p) => p.row),
+          gutter: t.gutter,
+        };
+      })()`);
+      await page.key("keyUp", "Digit6");
+      await page.key("keyUp", "Digit2");
+      await page.tap("Space");
+      await page.waitFor(`document.getElementById("transport-state").dataset.state === "stopped"`, "stopped");
+      // A hold that wraps the loop end shows as two pieces that may share a row.
+      assert(new Set(lane.pieces.map((p) => p[1])).size === 2, `two live holds ${JSON.stringify(lane)}`);
+      for (const a of lane.pieces) {
+        for (const b of lane.pieces) {
+          if (a !== b && a[0] === b[0]) assert(a[3] <= b[2] || b[3] <= a[2], `live holds overlap on a row ${JSON.stringify(lane)}`);
+        }
+      }
+      const below = Math.max(-1, ...lane.recorded);
+      assert(lane.live.every((row) => row > below), `live holds below recorded spans ${JSON.stringify(lane)}`);
+      assert(lane.gutter >= 92, `gutter fits the lane names ${JSON.stringify(lane)}`);
+    });
+
     await check("track group toggle persists across reload", async () => {
       await page.click('.wb-strip[data-strip="midi:Keys"] [data-bus="percussion"]');
       await page.waitFor(`document.querySelector('.wb-strip[data-strip="midi:Keys"]').dataset.group === "percussion"`, "Keys on percussion");
@@ -755,6 +787,19 @@ async function run(args) {
         await page.evaluate(`window.scrollTo(0, 0); document.getElementById("main-content").querySelector(".wb-upper").scrollTo(0, 0)`);
         await page.tap("Space");
         await page.waitFor(`document.getElementById("transport-state").dataset.state === "playing"`, "playing");
+        // Record two overlapping melodic spans so the shots show sub-row packing.
+        await page.tap("KeyR");
+        await page.waitFor(`document.getElementById("record").getAttribute("aria-pressed") === "true"`, "record armed");
+        await page.key("keyDown", "Digit2");
+        await sleep(250);
+        await page.key("keyDown", "Digit6");
+        await sleep(700);
+        await page.key("keyUp", "Digit2");
+        await sleep(200);
+        await page.key("keyUp", "Digit6");
+        await page.tap("KeyR");
+        await page.waitFor(`document.getElementById("record").getAttribute("aria-pressed") === "false"`, "record off");
+        await sleep(300);
         for (const [viewport, name] of [
           [WIDE, "wide"],
           [NARROW, "narrow"],
@@ -763,7 +808,9 @@ async function run(args) {
           for (const theme of ["light", "dark"]) {
             await setTheme(page, theme);
             await page.evaluate(`window.scrollTo(0, 0)`);
+            // Two simultaneous live holds, each on its own sub-row.
             await page.key("keyDown", "Digit6");
+            await page.key("keyDown", "Digit2");
             await sleep(900);
             await page.screenshot(path.join(args.screenshots, `${name}-${theme}.png`));
             if (name === "narrow") {
@@ -772,6 +819,7 @@ async function run(args) {
               await sleep(300);
               await page.screenshot(path.join(args.screenshots, `${name}-${theme}-deck.png`));
             }
+            await page.key("keyUp", "Digit2");
             await page.key("keyUp", "Digit6");
             await sleep(100);
           }

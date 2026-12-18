@@ -24,6 +24,11 @@
   row-gap: var(--cse-space-2);
 }
 
+.wb-session-name {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
 .wb-session {
   display: flex;
   flex-wrap: wrap;
@@ -306,6 +311,35 @@
   line-height: 16px;
 }
 
+/* Pressed bus and scope toggles carry a tick and an underline, not just a
+   fill colour, so the active choice reads in monochrome and high contrast.
+   The tick slot is reserved on every button so a toggle never shifts. */
+.wb-bus .cse-btn::before,
+.wb-segment .cse-btn::before {
+  content: "";
+  display: inline-block;
+  width: 1em;
+  text-align: center;
+}
+
+.wb-bus .cse-btn,
+.wb-segment .cse-btn {
+  gap: var(--cse-space-1);
+}
+
+.wb-bus .cse-btn[aria-pressed="true"]::before,
+.wb-segment .cse-btn[aria-pressed="true"]::before {
+  content: "\2713";
+  content: "\2713" / "";
+}
+
+.wb-bus .cse-btn[aria-pressed="true"],
+.wb-segment .cse-btn[aria-pressed="true"] {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
 .wb-renders {
   flex-direction: column;
   align-items: stretch;
@@ -346,26 +380,26 @@
   gap: var(--cse-space-1);
 }
 
+/* Legend swatches draw the canvas hatches: 45 degree lines every 4px for
+   Melodic, vertical lines every 3px for Percussion, a 4-3 dash for live. */
 .wb-swatch {
   display: inline-block;
+  flex: none;
   width: 18px;
   height: 10px;
-  border: var(--cse-border-hair) solid var(--cse-ink);
-  background-color: var(--cse-surface);
+  shape-rendering: crispEdges;
 }
 
-.wb-swatch-mel {
-  border-top-width: 4px;
-  border-top-style: dotted;
+.wb-swatch-fill {
+  fill: var(--cse-surface);
 }
 
-.wb-swatch-perc {
-  border-left-width: 4px;
-  border-left-style: double;
+.wb-swatch-hatch {
+  color: var(--cse-line-strong);
 }
 
-.wb-swatch-live {
-  border-style: dashed;
+.wb-swatch-edge {
+  color: var(--cse-ink);
 }
 
 .wb-canvas-wrap {

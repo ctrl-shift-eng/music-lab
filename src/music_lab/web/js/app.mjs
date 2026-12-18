@@ -10,6 +10,7 @@ import { TimelineCanvas } from "./timeline_canvas.mjs";
 import {
   GROUP_LABEL,
   describeSpan,
+  describeSpanDetail,
   formatBytes,
   formatPosition,
   holdPieces,
@@ -243,7 +244,7 @@ function renderSpans() {
   );
   const selected = all.find((span) => span.fx_id === ui.selected);
   $("span-selected").textContent = selected
-    ? `Selected: ${describeSpan(selected, ui.effects, ui.session.ppq, ui.session.time_signature)}`
+    ? `Selected: ${describeSpanDetail(selected, ui.effects, ui.session.ppq, ui.session.time_signature)}`
     : "No span selected. Click a span or pick one from the list.";
   for (const button of document.querySelectorAll("#span-edit button")) button.disabled = !selected;
   $("undo-span").disabled = !ui.recorded.some((ids) => ids.some((id) => all.some((s) => s.fx_id === id)));

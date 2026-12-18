@@ -131,6 +131,64 @@ export function packSpans(spans) {
 }
 
 /**
+ * Lay one lane out: recorded spans and live holds, each on a sub-row where
+ * nothing else overlaps it. Recorded spans pack first, so their rows never
+ * move while a hold grows; live holds take the rows below them, packed so
+ * simultaneous holds never cover each other. Live holds are
+ * { startTick, endTick, ... }. Returns { placed: [{ span, row }],
+ * live: [{ hold, row }], rows } with rows at least 1.
+ */
+export function packLane(spans, live = []) {
+  const recorded = packSpans(spans);
+  const base = spans.length ? recorded.rows : 0;
+  const order = live
+    .map((hold, index) => ({ hold, index }))
+    .sort((a, b) => a.hold.startTick - b.hold.startTick || a.index - b.index);
+  const rows = [];
+  const placedLive = [];
+  for (const { hold } of order) {
+    let row = rows.findIndex((items) => items.every((other) => other.endTick <= hold.startTick || other.startTick >= hold.endTick));
+    if (row === -1) {
+      row = rows.length;
+      rows.push([]);
+    }
+    rows[row].push(hold);
+    placedLive.push({ hold, row: base + row });
+  }
+  return { placed: recorded.placed, live: placedLive, rows: Math.max(1, base + rows.length) };
+}
+
+/** Short pad code for an effect: M2 for Melodic slot 2, P2 for Percussion slot 2. */
+export function effectCode(effect) {
+  if (!effect) return null;
+  return `${effect.group === "percussion" ? "P" : "M"}${effect.slot}`;
+}
+
+/**
+ * Label candidates for a timeline block, longest first: the full label with
+ * its scope tag or live prefix, the effect label, the pad code, then #slot.
+ */
+export function blockLabels(item, effect) {
+  const name = effect ? effect.label : String(item.effect);
+  const labels = [];
+  if (item.live) labels.push(`${item.recording ? "Rec" : "Live"} · ${name}`);
+  else labels.push(`${name} · ${item.scope === "track" ? item.track : "Grp"}`);
+  labels.push(name);
+  if (effect) labels.push(effectCode(effect), `#${effect.slot}`);
+  return labels;
+}
+
+/**
+ * The longest candidate whose measured width fits maxWidth, or "" when none
+ * fits. Text is never cut, so a narrow block shows a code or nothing.
+ */
+export function fitLabel(candidates, maxWidth, measure) {
+  if (!(maxWidth > 0)) return "";
+  for (const text of candidates) if (text && measure(text) <= maxWidth) return text;
+  return "";
+}
+
+/**
  * The visible parts of a hold on the loop: from its press to now, wrapped
  * into [loopStart, loopEnd). Ticks are the engine's unwrapped ticks.
  */
@@ -183,6 +241,16 @@ export function describeSpan(span, effects, ppq, timeSignature) {
   const from = formatPosition(span.start_tick, ppq, timeSignature);
   const to = formatPosition(span.end_tick, ppq, timeSignature);
   return `${label}, ${GROUP_LABEL[span.group] ?? span.group}, ${scopeBadge(span)}, ${from} to ${to}`;
+}
+
+/** Full detail for the selected-span bar: adds the pad slot and tick range. */
+export function describeSpanDetail(span, effects, ppq, timeSignature) {
+  const effect = effects.get(span.effect);
+  const name = effect ? `${effect.label} (${effectCode(effect)}, slot ${effect.slot})` : span.effect;
+  const from = formatPosition(span.start_tick, ppq, timeSignature);
+  const to = formatPosition(span.end_tick, ppq, timeSignature);
+  const group = GROUP_LABEL[span.group] ?? span.group;
+  return `${name}, ${group}, ${scopeBadge(span)}, ${from} to ${to}, ticks ${span.start_tick} to ${span.end_tick}`;
 }
 
 /** File size for a render link. */

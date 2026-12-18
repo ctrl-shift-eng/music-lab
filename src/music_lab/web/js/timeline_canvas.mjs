@@ -4,16 +4,23 @@
 // Every colour comes from the CSE Kit custom properties on the root element,
 // read again on each theme change, so the canvas follows Light and Dark.
 // Colour is never the only cue: lanes carry a hatch pattern (diagonal for
-// Melodic, vertical for Percussion), live holds a dashed border and a text
-// prefix, and the selected span a heavy border.
+// Melodic, vertical for Percussion), live holds a dashed border and their own
+// sub-rows, and the selected span a heavy border. Block labels are measured
+// and fall back to a pad code or nothing, never a clipped fragment.
 
-import { GROUP_LABEL, GROUP_ORDER, meter, packSpans, scopeBadge } from "./workbench_model.mjs";
+import { GROUP_LABEL, GROUP_ORDER, blockLabels, fitLabel, meter, packLane } from "./workbench_model.mjs";
 
 const RULER = 22;
 const ROW = 24;
 const LANE_PAD = 6;
 const MIN_ROWS = 2;
 const BAND = 4;
+// Inner text inset: 5px from the block's left edge and 5px kept on the right.
+const LABEL_PAD = 10;
+// The lane-name gutter never gets narrower than this, and leaves this much
+// room between the longest lane name and the divider.
+const MIN_GUTTER = 92;
+const GUTTER_ROOM = 24;
 
 const TOKENS = [
   "surface",
@@ -105,7 +112,10 @@ export class TimelineCanvas {
     const lanes = [];
     let y = RULER;
     for (const group of GROUP_ORDER) {
-      const packed = packSpans(this.spans.filter((span) => span.group === group));
+      const packed = packLane(
+        this.spans.filter((span) => span.group === group),
+        this.live.filter((hold) => hold.group === group),
+      );
       const rows = Math.max(MIN_ROWS, packed.rows);
       const height = rows * ROW + LANE_PAD * 2;
       lanes.push({ group, y, height, packed });
@@ -126,7 +136,16 @@ export class TimelineCanvas {
       this.canvas.style.width = `${width}px`;
       this.canvas.style.height = `${height}px`;
     }
-    this.gutter = width < 560 ? 76 : 104;
+    this.gutter = this.gutterWidth(width);
+  }
+
+  /** Gutter wide enough that the divider never touches a lane name. */
+  gutterWidth(width) {
+    const { ctx, palette: p } = this;
+    ctx.font = `600 12px ${p["font-mono"]}`;
+    const names = GROUP_ORDER.map((group) => ctx.measureText(GROUP_LABEL[group]).width);
+    const fitted = Math.ceil(Math.max(...names)) + GUTTER_ROOM;
+    return Math.max(width < 560 ? MIN_GUTTER : 104, fitted);
   }
 
   draw() {
@@ -139,8 +158,10 @@ export class TimelineCanvas {
     ctx.fillRect(0, 0, this.width, this.height);
     this.drawGrid(lanes);
     this.hits = [];
-    for (const lane of lanes) this.drawLane(lane);
-    this.drawLive(lanes);
+    for (const lane of lanes) {
+      this.drawLane(lane);
+      this.drawLive(lane);
+    }
     this.drawPlayhead();
   }
 
@@ -236,36 +257,34 @@ export class TimelineCanvas {
       ctx.setLineDash([]);
       if (selected) ctx.strokeRect(x0 + 1, y + 1, w - 2, h - 2);
       else ctx.strokeRect(Math.round(x0) + 0.5, y + 0.5, Math.max(2, Math.round(w) - 1), h - 1);
-      const effect = this.effects.get(span.effect);
-      const label = `${effect ? effect.label : span.effect} · ${span.scope === "track" ? scopeBadge(span) : "G"}`;
-      this.label(label, x0, y + BAND, w, h - BAND, selected ? p["on-accent"] : p.ink);
+      const labels = blockLabels(span, this.effects.get(span.effect));
+      this.label(labels, x0, y + BAND, w, h - BAND, selected ? p["on-accent"] : p.ink);
       this.hits.push({ fxId: span.fx_id, x: x0, y, w, h });
     }
   }
 
-  label(text, x, y, w, h, colour) {
-    if (w < 18) return;
+  /**
+   * Draw the longest candidate label that fits the block whole. Text is
+   * measured, never clipped, so a narrow block shows a pad code or nothing.
+   */
+  label(candidates, x, y, w, h, colour) {
     const { ctx, palette: p } = this;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(x + 2, y, w - 4, h);
-    ctx.clip();
-    ctx.fillStyle = colour;
     ctx.font = `600 11px ${p["font-mono"]}`;
+    const text = fitLabel(candidates, w - LABEL_PAD, (t) => ctx.measureText(t).width);
+    if (!text) return "";
+    ctx.fillStyle = colour;
     ctx.textBaseline = "middle";
     ctx.fillText(text, x + 5, y + h / 2 + 1);
-    ctx.restore();
+    return text;
   }
 
-  drawLive(lanes) {
+  drawLive(lane) {
     const { ctx, palette: p } = this;
-    for (const hold of this.live) {
-      const lane = lanes.find((l) => l.group === hold.group);
-      if (!lane) continue;
+    for (const { hold, row } of lane.packed.live) {
       const x0 = Math.max(this.gutter, this.xOf(hold.startTick));
       const x1 = Math.min(this.width - 1, this.xOf(hold.endTick));
       const w = Math.max(3, x1 - x0);
-      const y = lane.y + lane.height - ROW - LANE_PAD + 2;
+      const y = lane.y + LANE_PAD + row * ROW + 2;
       const h = ROW - 4;
       ctx.fillStyle = hold.recording ? p.signal : p.surface;
       ctx.fillRect(x0, y, w, h);
@@ -274,9 +293,8 @@ export class TimelineCanvas {
       ctx.setLineDash([4, 3]);
       ctx.strokeRect(Math.round(x0) + 0.5, y + 0.5, Math.max(2, Math.round(w) - 1), h - 1);
       ctx.setLineDash([]);
-      const effect = this.effects.get(hold.effect);
-      const name = effect ? effect.label : hold.effect;
-      this.label(`${hold.recording ? "Rec" : "Live"} · ${name}`, x0, y, w, h, hold.recording ? p["on-signal"] : p.ink);
+      const labels = blockLabels({ ...hold, live: true }, this.effects.get(hold.effect));
+      this.label(labels, x0, y, w, h, hold.recording ? p["on-signal"] : p.ink);
     }
   }
 
