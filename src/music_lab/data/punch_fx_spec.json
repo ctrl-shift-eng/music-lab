@@ -1,0 +1,569 @@
+{
+  "schema": "music-lab.punch-fx-spec",
+  "version": 1,
+  "title": "Punch-in FX",
+  "description": "Clean-room catalog and evaluation rules for 24 momentary performance effects. Python (music_lab.punch_fx) and the browser engine both read this file.",
+  "groups": [
+    "percussion",
+    "melodic"
+  ],
+  "scopes": [
+    "group",
+    "track"
+  ],
+  "timing": {
+    "default_ppq": 480,
+    "sixteenth_ticks": "max(1, ppq // 4)",
+    "grid": "absolute: ticks k * sixteenth_ticks with start_tick <= tick < end_tick; k is the absolute step index",
+    "span_interval": "start_tick <= tick < end_tick"
+  },
+  "midi_input": {
+    "channel": 10,
+    "channel_index": 9,
+    "first_note": 53,
+    "last_note": 76,
+    "percussion_notes": [
+      53,
+      64
+    ],
+    "melodic_notes": [
+      65,
+      76
+    ]
+  },
+  "keyboard": {
+    "layout": "US-ANSI",
+    "melodic_row": "number row, Digit1 to Equal",
+    "percussion_row": "home row, KeyA to Backslash",
+    "reserved": [
+      {
+        "code": "Space",
+        "action": "play_stop"
+      },
+      {
+        "code": "KeyR",
+        "action": "arm_record"
+      },
+      {
+        "code": "ShiftLeft",
+        "action": "single_track_scope"
+      },
+      {
+        "code": "ShiftRight",
+        "action": "single_track_scope"
+      }
+    ]
+  },
+  "track_groups": {
+    "default": "melodic",
+    "percussion_channel_index": 9,
+    "name_token_pattern": "[a-z0-9]+",
+    "percussion_name_tokens": [
+      "clap",
+      "claps",
+      "cymbal",
+      "cymbals",
+      "drum",
+      "drums",
+      "hat",
+      "hats",
+      "hihat",
+      "hihats",
+      "kick",
+      "kicks",
+      "kit",
+      "perc",
+      "percussion",
+      "snare",
+      "snares",
+      "tom",
+      "toms"
+    ],
+    "generated_percussion_track": "Punch FX Drums",
+    "generated_percussion_channel_index": 9
+  },
+  "prng": {
+    "algorithm": "mulberry32",
+    "seed": "uint32",
+    "step": "state = (state + 0x6D2B79F5) mod 2^32; t = imul(state ^ (state >>> 15), state | 1); t ^= t + imul(t ^ (t >>> 7), t | 61); out = (t ^ (t >>> 14)) >>> 0",
+    "float": "out / 4294967296",
+    "reference_js": "function mulberry32(a) { return function () { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), a | 1); t = (t + Math.imul(t ^ (t >>> 7), t | 61)) ^ t; return (t ^ (t >>> 14)) >>> 0; }; }"
+  },
+  "evaluation": {
+    "stages": [
+      "generate",
+      "time",
+      "transform",
+      "mute",
+      "control"
+    ],
+    "span_order": [
+      "start_tick",
+      "end_tick",
+      "group",
+      "effect",
+      "scope",
+      "track_or_empty",
+      "fx_id"
+    ],
+    "note_order": [
+      "start_tick",
+      "track",
+      "channel",
+      "pitch",
+      "note_id"
+    ],
+    "control_order": "tick, then resets before span values, then emission order",
+    "mute_priority": "mute runs after every note stage: target notes starting inside a mute span are dropped and earlier target notes sounding into it end at its start_tick",
+    "integer_math": "all scaling uses floor division of non-negative integers; negative bends are negated after the division",
+    "copy_note_id": "<source note_id>~<fx_id>~<suffix>",
+    "generated_note_id": "<fx_id>~<tag>~<suffix>",
+    "stage_order": "for each stage in order, run every span with a handler for that stage, in span order, over the current note list",
+    "targets": "a note is a target when its track group equals the span group and, for track scope, its track equals span.track",
+    "track_group_source": "explicit track_groups override the heuristic; generator tracks join percussion",
+    "generator_track": "track scope: span.track. Group scope: the first percussion track by name, else generated_percussion_track",
+    "control_tracks": "track scope: span.track. Group scope: every track of the span group by name (input, explicit and generator tracks)",
+    "control_channel": "the channel of the track's first note in note order, else 9 for percussion and 0 for melodic"
+  },
+  "effects": [
+    {
+      "slot": 1,
+      "id": "perc_mute",
+      "label": "Mute",
+      "group": "percussion",
+      "midi_note": 53,
+      "keyboard_key": "a",
+      "keyboard_code": "KeyA",
+      "stage": "mute",
+      "stem_dsp_mode": "gain_ramp_silence",
+      "stem_midi_only": false,
+      "params": {},
+      "rule": "Drop target notes starting in the span. Cut earlier target notes that sound at start_tick so they end there. Runs after every note stage, so mute always wins."
+    },
+    {
+      "slot": 2,
+      "id": "perc_chop",
+      "label": "Chop",
+      "group": "percussion",
+      "midi_note": 54,
+      "keyboard_key": "s",
+      "keyboard_code": "KeyS",
+      "stage": "time",
+      "stem_dsp_mode": "transient_slice",
+      "stem_midi_only": false,
+      "params": {
+        "accent_percent": [
+          100,
+          70
+        ],
+        "max_duration_sixteenths": 1
+      },
+      "rule": "For each target note starting in the span, retrigger it on every grid tick after its start and before the next later onset on its track (or end_tick). Copy velocity = max(1, velocity * accent_percent[k % 2] // 100); duration = min(duration, max_duration_sixteenths * sixteenth, end_tick - tick); suffix = k."
+    },
+    {
+      "slot": 3,
+      "id": "perc_repeat_2",
+      "label": "Repeat 2",
+      "group": "percussion",
+      "midi_note": 55,
+      "keyboard_key": "d",
+      "keyboard_code": "KeyD",
+      "stage": "time",
+      "stem_dsp_mode": "ring_buffer_loop",
+      "stem_midi_only": false,
+      "params": {
+        "window_sixteenths": 2
+      },
+      "rule": "window = min(window_sixteenths * sixteenth, span length). Keep target notes starting in [start_tick, start_tick + window), clipped to end at the window end. Drop the other target notes starting in the span. Copy the kept notes every window until end_tick; copy duration = min(kept duration, end_tick - copy tick); suffix = lap number from 1."
+    },
+    {
+      "slot": 4,
+      "id": "perc_pan_alternate",
+      "label": "Pan alternate",
+      "group": "percussion",
+      "midi_note": 56,
+      "keyboard_key": "f",
+      "keyboard_code": "KeyF",
+      "stage": "control",
+      "stem_dsp_mode": "step_pan",
+      "stem_midi_only": false,
+      "params": {
+        "controller": 10,
+        "values": [
+          20,
+          108
+        ],
+        "reset": 64
+      },
+      "rule": "On every grid tick of each target track emit CC controller = values[k % 2]. Emit reset at end_tick."
+    },
+    {
+      "slot": 5,
+      "id": "perc_repeat_3",
+      "label": "Repeat 3",
+      "group": "percussion",
+      "midi_note": 57,
+      "keyboard_key": "g",
+      "keyboard_code": "KeyG",
+      "stage": "time",
+      "stem_dsp_mode": "ring_buffer_loop",
+      "stem_midi_only": false,
+      "params": {
+        "window_sixteenths": 3
+      },
+      "rule": "window = min(window_sixteenths * sixteenth, span length). Keep target notes starting in [start_tick, start_tick + window), clipped to end at the window end. Drop the other target notes starting in the span. Copy the kept notes every window until end_tick; copy duration = min(kept duration, end_tick - copy tick); suffix = lap number from 1."
+    },
+    {
+      "slot": 6,
+      "id": "perc_octave_up",
+      "label": "Octave up",
+      "group": "percussion",
+      "midi_note": 58,
+      "keyboard_key": "h",
+      "keyboard_code": "KeyH",
+      "stage": "transform",
+      "stem_dsp_mode": "resample_pitch_shift",
+      "stem_midi_only": false,
+      "params": {
+        "semitones": 12
+      },
+      "rule": "Add semitones to the pitch of target notes starting in the span, clamped to 0..127."
+    },
+    {
+      "slot": 7,
+      "id": "perc_follow",
+      "label": "Follow",
+      "group": "percussion",
+      "midi_note": 59,
+      "keyboard_key": "j",
+      "keyboard_code": "KeyJ",
+      "stage": "generate",
+      "stem_dsp_mode": "midi_only",
+      "stem_midi_only": true,
+      "params": {
+        "accent_pitch": 36,
+        "accent_velocity": 96,
+        "mid_pitch": 37,
+        "mid_velocity": 64,
+        "light_pitch": 42,
+        "gate_divisor": 2
+      },
+      "rule": "For each distinct start tick of melodic input notes in the span, add one note on the generator track. Velocity = the highest velocity at that tick. Pitch = accent_pitch when velocity >= accent_velocity, mid_pitch when >= mid_velocity, else light_pitch. Duration = min(max(1, sixteenth // gate_divisor), end_tick - tick). Tag follow, suffix = tick."
+    },
+    {
+      "slot": 8,
+      "id": "perc_kick_snare_fill",
+      "label": "Kick-snare fill",
+      "group": "percussion",
+      "midi_note": 60,
+      "keyboard_key": "k",
+      "keyboard_code": "KeyK",
+      "stage": "generate",
+      "stem_dsp_mode": "synth_fill_overlay",
+      "stem_midi_only": false,
+      "params": {
+        "kick_pitch": 36,
+        "snare_pitch": 38,
+        "velocity_floor": 64,
+        "velocity_ceiling": 127,
+        "roll_sixteenths": 4,
+        "gate_divisor": 2
+      },
+      "rule": "Draw one PRNG value per grid tick (index i of n, stream seeded with seed). Snare when n - i <= roll_sixteenths or k % 4 == 2; kick when k % 4 == 0; else bits & 3: 0 rest, 1 kick, 2 or 3 snare. Velocity = velocity_floor + (velocity_ceiling - velocity_floor) * (i + 1) // n. Duration = min(max(1, sixteenth // gate_divisor), end_tick - tick). Tag fill, suffix = k."
+    },
+    {
+      "slot": 9,
+      "id": "perc_short",
+      "label": "Short",
+      "group": "percussion",
+      "midi_note": 61,
+      "keyboard_key": "l",
+      "keyboard_code": "KeyL",
+      "stage": "transform",
+      "stem_dsp_mode": "envelope_gate",
+      "stem_midi_only": false,
+      "params": {
+        "ppq_divisor": 16,
+        "stem_gate_ms": 25
+      },
+      "rule": "Clip target notes starting in the span to at most max(1, ppq // ppq_divisor) ticks."
+    },
+    {
+      "slot": 10,
+      "id": "perc_hat_groove",
+      "label": "Hat groove",
+      "group": "percussion",
+      "midi_note": 62,
+      "keyboard_key": ";",
+      "keyboard_code": "Semicolon",
+      "stage": "generate",
+      "stem_dsp_mode": "synth_hat_overlay",
+      "stem_midi_only": false,
+      "params": {
+        "closed_pitch": 42,
+        "open_pitch": 46,
+        "swing_divisor": 6,
+        "downbeat_velocity": 100,
+        "open_velocity": 90,
+        "offbeat_velocity": 60,
+        "humanize_shift": 28,
+        "closed_gate_divisor": 2
+      },
+      "rule": "Draw one PRNG value per grid tick (stream seeded with seed). Tick = k * sixteenth, plus sixteenth // swing_divisor when k is odd; skip ticks at or after end_tick. When k % 4 == 2: open_pitch, open_velocity, duration sixteenth. Else closed_pitch, downbeat_velocity when k % 4 == 0 or offbeat_velocity, duration max(1, sixteenth // closed_gate_divisor). Velocity = min(127, velocity + (bits >> humanize_shift)). Duration is clipped to end_tick. Tag hat, suffix = k."
+    },
+    {
+      "slot": 11,
+      "id": "perc_soft_attack",
+      "label": "Soft attack",
+      "group": "percussion",
+      "midi_note": 63,
+      "keyboard_key": "'",
+      "keyboard_code": "Quote",
+      "stage": "transform",
+      "stem_dsp_mode": "attack_swell",
+      "stem_midi_only": false,
+      "params": {
+        "velocity_start_percent": 40,
+        "controller": 11,
+        "cc_start": 32,
+        "reset": 127
+      },
+      "rule": "Target notes starting in the span: percent = velocity_start_percent + (100 - velocity_start_percent) * (start - start_tick) // length; velocity = max(1, velocity * percent // 100). On every grid tick of each target track emit CC controller = cc_start + (127 - cc_start) * (tick - start_tick) // length. Emit reset at end_tick."
+    },
+    {
+      "slot": 12,
+      "id": "perc_random_kit",
+      "label": "Random kit",
+      "group": "percussion",
+      "midi_note": 64,
+      "keyboard_key": "\\",
+      "keyboard_code": "Backslash",
+      "stage": "transform",
+      "stem_dsp_mode": "beat_slice_shuffle",
+      "stem_midi_only": false,
+      "params": {
+        "kit": [
+          36,
+          38,
+          42,
+          46,
+          39,
+          45,
+          48,
+          50,
+          49,
+          51
+        ]
+      },
+      "rule": "Target notes starting in the span: bits = first mulberry32 output for seed ^ (start // sixteenth); pitch = kit[(bits + pitch) % len(kit)]."
+    },
+    {
+      "slot": 1,
+      "id": "mel_mute",
+      "label": "Mute",
+      "group": "melodic",
+      "midi_note": 65,
+      "keyboard_key": "1",
+      "keyboard_code": "Digit1",
+      "stage": "mute",
+      "stem_dsp_mode": "gain_ramp_silence",
+      "stem_midi_only": false,
+      "params": {},
+      "rule": "Drop target notes starting in the span. Cut earlier target notes that sound at start_tick so they end there. Runs after every note stage, so mute always wins."
+    },
+    {
+      "slot": 2,
+      "id": "mel_stutter",
+      "label": "Stutter",
+      "group": "melodic",
+      "midi_note": 66,
+      "keyboard_key": "2",
+      "keyboard_code": "Digit2",
+      "stage": "time",
+      "stem_dsp_mode": "retrigger_gate",
+      "stem_midi_only": false,
+      "params": {
+        "gate_divisor": 2
+      },
+      "rule": "For target notes sounding in the span: keep the part before start_tick; add pieces at max(note start, start_tick) and at every grid tick before stop = min(note end, end_tick); piece duration = min(max(1, sixteenth // gate_divisor), stop - tick), suffix = tick; the part after end_tick resumes as suffix tail."
+    },
+    {
+      "slot": 3,
+      "id": "mel_repeat_2",
+      "label": "Repeat 2",
+      "group": "melodic",
+      "midi_note": 67,
+      "keyboard_key": "3",
+      "keyboard_code": "Digit3",
+      "stage": "time",
+      "stem_dsp_mode": "ring_buffer_loop",
+      "stem_midi_only": false,
+      "params": {
+        "window_sixteenths": 2
+      },
+      "rule": "window = min(window_sixteenths * sixteenth, span length). Keep target notes starting in [start_tick, start_tick + window), clipped to end at the window end. Drop the other target notes starting in the span. Copy the kept notes every window until end_tick; copy duration = min(kept duration, end_tick - copy tick); suffix = lap number from 1."
+    },
+    {
+      "slot": 4,
+      "id": "mel_pan_sweep",
+      "label": "Pan sweep",
+      "group": "melodic",
+      "midi_note": 68,
+      "keyboard_key": "4",
+      "keyboard_code": "Digit4",
+      "stage": "control",
+      "stem_dsp_mode": "lfo_pan_sweep",
+      "stem_midi_only": false,
+      "params": {
+        "controller": 10,
+        "min": 20,
+        "max": 108,
+        "period_sixteenths": 16,
+        "reset": 64
+      },
+      "rule": "On every grid tick of each target track: q = (k + period_sixteenths // 4) % period_sixteenths, h = q when q <= period_sixteenths // 2 else period_sixteenths - q; emit CC controller = min + (max - min) * h // (period_sixteenths // 2). Emit reset at end_tick."
+    },
+    {
+      "slot": 5,
+      "id": "mel_repeat_3",
+      "label": "Repeat 3",
+      "group": "melodic",
+      "midi_note": 69,
+      "keyboard_key": "5",
+      "keyboard_code": "Digit5",
+      "stage": "time",
+      "stem_dsp_mode": "ring_buffer_loop",
+      "stem_midi_only": false,
+      "params": {
+        "window_sixteenths": 3
+      },
+      "rule": "window = min(window_sixteenths * sixteenth, span length). Keep target notes starting in [start_tick, start_tick + window), clipped to end at the window end. Drop the other target notes starting in the span. Copy the kept notes every window until end_tick; copy duration = min(kept duration, end_tick - copy tick); suffix = lap number from 1."
+    },
+    {
+      "slot": 6,
+      "id": "mel_octave_down",
+      "label": "Octave down",
+      "group": "melodic",
+      "midi_note": 70,
+      "keyboard_key": "6",
+      "keyboard_code": "Digit6",
+      "stage": "transform",
+      "stem_dsp_mode": "resample_pitch_shift",
+      "stem_midi_only": false,
+      "params": {
+        "semitones": -12
+      },
+      "rule": "Add semitones to the pitch of target notes starting in the span, clamped to 0..127."
+    },
+    {
+      "slot": 7,
+      "id": "mel_follow",
+      "label": "Follow",
+      "group": "melodic",
+      "midi_note": 71,
+      "keyboard_key": "7",
+      "keyboard_code": "Digit7",
+      "stage": "time",
+      "stem_dsp_mode": "midi_only",
+      "stem_midi_only": true,
+      "params": {},
+      "rule": "Onsets = distinct start ticks of percussion notes in the span, after the generate stage and earlier time spans. With no onsets nothing changes. Else drop target notes starting in the span, cut target notes sounding at start_tick to end there, and at each onset, per target track, copy every target note that starts at the latest target start tick at or before the onset. Copy duration runs to the next onset or end_tick; suffix = onset tick."
+    },
+    {
+      "slot": 8,
+      "id": "mel_ramp_up",
+      "label": "Ramp up",
+      "group": "melodic",
+      "midi_note": 72,
+      "keyboard_key": "8",
+      "keyboard_code": "Digit8",
+      "stage": "control",
+      "stem_dsp_mode": "pitch_glide_up",
+      "stem_midi_only": false,
+      "params": {
+        "bend_target": 8191,
+        "ppq_divisor": 16,
+        "reset": 0
+      },
+      "rule": "From start_tick, every max(1, ppq // ppq_divisor) ticks before end_tick, emit pitch bend sign(bend_target) * (abs(bend_target) * (tick - start_tick) // length) on each target track. Emit reset at end_tick."
+    },
+    {
+      "slot": 9,
+      "id": "mel_short",
+      "label": "Short",
+      "group": "melodic",
+      "midi_note": 73,
+      "keyboard_key": "9",
+      "keyboard_code": "Digit9",
+      "stage": "transform",
+      "stem_dsp_mode": "envelope_gate",
+      "stem_midi_only": false,
+      "params": {
+        "ppq_divisor": 16,
+        "stem_gate_ms": 25
+      },
+      "rule": "Clip target notes starting in the span to at most max(1, ppq // ppq_divisor) ticks."
+    },
+    {
+      "slot": 10,
+      "id": "mel_ramp_down",
+      "label": "Ramp down",
+      "group": "melodic",
+      "midi_note": 74,
+      "keyboard_key": "0",
+      "keyboard_code": "Digit0",
+      "stage": "control",
+      "stem_dsp_mode": "pitch_glide_down",
+      "stem_midi_only": false,
+      "params": {
+        "bend_target": -8192,
+        "ppq_divisor": 16,
+        "reset": 0
+      },
+      "rule": "From start_tick, every max(1, ppq // ppq_divisor) ticks before end_tick, emit pitch bend sign(bend_target) * (abs(bend_target) * (tick - start_tick) // length) on each target track. Emit reset at end_tick."
+    },
+    {
+      "slot": 11,
+      "id": "mel_soft_attack",
+      "label": "Soft attack",
+      "group": "melodic",
+      "midi_note": 75,
+      "keyboard_key": "-",
+      "keyboard_code": "Minus",
+      "stage": "transform",
+      "stem_dsp_mode": "attack_swell",
+      "stem_midi_only": false,
+      "params": {
+        "velocity_start_percent": 40,
+        "controller": 11,
+        "cc_start": 32,
+        "reset": 127
+      },
+      "rule": "Target notes starting in the span: percent = velocity_start_percent + (100 - velocity_start_percent) * (start - start_tick) // length; velocity = max(1, velocity * percent // 100). On every grid tick of each target track emit CC controller = cc_start + (127 - cc_start) * (tick - start_tick) // length. Emit reset at end_tick."
+    },
+    {
+      "slot": 12,
+      "id": "mel_random_leap",
+      "label": "Random leap",
+      "group": "melodic",
+      "midi_note": 76,
+      "keyboard_key": "=",
+      "keyboard_code": "Equal",
+      "stage": "transform",
+      "stem_dsp_mode": "midi_only",
+      "stem_midi_only": true,
+      "params": {
+        "intervals": [
+          -12,
+          -7,
+          -5,
+          0,
+          5,
+          7,
+          12
+        ]
+      },
+      "rule": "Number target notes starting in the span 0, 1, 2 in note order. bits = first mulberry32 output for seed ^ index; pitch += intervals[bits % len(intervals)], clamped to 0..127."
+    }
+  ]
+}

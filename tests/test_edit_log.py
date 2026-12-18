@@ -6,9 +6,11 @@ from tempfile import TemporaryDirectory
 from music_lab.edit_log import (
     EditOp,
     EditSession,
+    FxSpan,
     NoteEvent,
     append_op,
     apply_ops,
+    apply_ops_full,
     load_ops,
     save_ops,
     state_digest,
@@ -150,3 +152,152 @@ class EditLogTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "line 2"):
                         load_ops(path)
                     path.write_bytes(save)
+
+
+SPAN = FxSpan("fx1", "perc_chop", "percussion", "group", 0, 480, 7)
+TRACK_SPAN = FxSpan("fx2", "mel_stutter", "melodic", "track", 240, 960, 0xFFFFFFFF, "Keys")
+ADD_SPAN = EditOp("add_fx_span", fx_span=SPAN)
+
+
+class FxSpanTests(unittest.TestCase):
+    def test_constraints(self):
+        for changes in [
+            {"fx_id": " "},
+            {"effect": "unknown"},
+            {"effect": "mel_chop"},
+            {"effect": "mel_mute"},
+            {"group": "drums"},
+            {"scope": "lane"},
+            {"track": "Keys"},
+            {"start_tick": -1},
+            {"end_tick": 0},
+            {"seed": -1},
+            {"seed": 2**32},
+            {"seed": True},
+            {"start_tick": 1.0},
+        ]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                replace(SPAN, **changes)
+        for changes in [{"track": None}, {"track": " "}]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                replace(TRACK_SPAN, **changes)
+        with self.assertRaises(ValueError):
+            replace(SPAN, start_tick=480)
+
+    def test_serialization_omits_group_track(self):
+        self.assertNotIn("track", SPAN.to_dict())
+        self.assertEqual(FxSpan.from_dict(TRACK_SPAN.to_dict()), TRACK_SPAN)
+        op = EditOp("add_fx_span", fx_span=TRACK_SPAN)
+        self.assertEqual(EditOp.from_dict(op.to_dict()), op)
+        for data in [
+            {"op": "add_fx_span"},
+            {"op": "add_fx_span", "fx_span": {**SPAN.to_dict(), "track": None}},
+            {"op": "add_fx_span", "fx_span": {**SPAN.to_dict(), "extra": 1}},
+            {"op": "add_fx_span", "fx_span": [], "note_id": "a"},
+            {"op": "add_fx_span", "fx_span": SPAN.to_dict(), "fx_id": "fx1"},
+            {"op": "delete_fx_span"},
+            {"op": "delete_fx_span", "fx_id": "fx1", "start_tick": 1},
+            {"op": "move_fx_span", "fx_id": "fx1"},
+            {"op": "move_fx_span", "fx_id": "fx1", "start_tick": 5, "end_tick": 5},
+            {"op": "move_fx_span", "fx_id": "fx1", "scope": "group", "track": "Keys"},
+            {"op": "move_fx_span", "fx_id": "fx1", "scope": "all"},
+            {"op": "move_fx_span", "fx_id": "fx1", "pitch": 1},
+            {"op": "move_note", "note_id": "a", "end_tick": 4},
+            {"op": "add_note", "note": NOTE.__dict__, "fx_id": "x"},
+        ]:
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                EditOp.from_dict(data)
+
+    def test_replay_and_ordering(self):
+        later = replace(SPAN, fx_id="a", start_tick=10, end_tick=20)
+        ops = [ADD, ADD_SPAN, EditOp("add_fx_span", fx_span=later), EditOp("add_fx_span", fx_span=TRACK_SPAN)]
+        notes, spans = apply_ops_full([], ops)
+        self.assertEqual(notes, [NOTE])
+        self.assertEqual(spans, [SPAN, later, TRACK_SPAN])
+        self.assertEqual(apply_ops([], ops), [NOTE])
+        _, base = apply_ops_full([], [], [TRACK_SPAN, SPAN])
+        self.assertEqual(base, [SPAN, TRACK_SPAN])
+
+    def test_duplicate_and_missing_fx_ids(self):
+        with self.assertRaisesRegex(ValueError, "duplicate fx_id"):
+            apply_ops([], [ADD_SPAN, ADD_SPAN])
+        with self.assertRaisesRegex(ValueError, "duplicate fx_id"):
+            apply_ops_full([], [ADD_SPAN], [SPAN])
+        for op in [
+            EditOp("delete_fx_span", fx_id="nope"),
+            EditOp("move_fx_span", fx_id="nope", start_tick=1),
+        ]:
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, "missing fx_id"):
+                apply_ops([], [op])
+
+    def test_move(self):
+        def moved(span, **fields):
+            return apply_ops_full([], [EditOp("move_fx_span", fx_id=span.fx_id, **fields)], [span])[1][0]
+
+        self.assertEqual(moved(SPAN, start_tick=100, end_tick=200), replace(SPAN, start_tick=100, end_tick=200))
+        self.assertEqual(moved(SPAN, end_tick=1), replace(SPAN, end_tick=1))
+        self.assertEqual(
+            moved(SPAN, scope="track", track="Drums"), replace(SPAN, scope="track", track="Drums")
+        )
+        self.assertEqual(moved(TRACK_SPAN, scope="group"), replace(TRACK_SPAN, scope="group", track=None))
+        self.assertEqual(moved(TRACK_SPAN, track="Pad"), replace(TRACK_SPAN, track="Pad"))
+        for span, fields in [
+            (SPAN, {"start_tick": 480}),
+            (TRACK_SPAN, {"end_tick": 240}),
+            (SPAN, {"scope": "track"}),
+            (SPAN, {"track": "Drums"}),
+        ]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                moved(span, **fields)
+
+    def test_digest_is_backwards_compatible(self):
+        self.assertEqual(
+            state_digest([NOTE], []), "95079de03089194791c8c3b8c81bac3688be1e415858ce771c0751c5445606b0"
+        )
+        with_span = state_digest([NOTE], [SPAN])
+        self.assertNotEqual(with_span, state_digest([NOTE]))
+        self.assertEqual(state_digest([NOTE], [TRACK_SPAN, SPAN]), state_digest([NOTE], [SPAN, TRACK_SPAN]))
+        self.assertNotEqual(state_digest([], [SPAN]), state_digest([]))
+
+    def test_session_undo_redo_with_spans(self):
+        session = EditSession([NOTE])
+        start = session.digest()
+        self.assertEqual(start, state_digest([NOTE]))
+        session.apply(ADD_SPAN)
+        session.apply(EditOp("move_fx_span", fx_id="fx1", end_tick=960))
+        session.apply(VELOCITY)
+        self.assertEqual(session.fx_spans(), [replace(SPAN, end_tick=960)])
+        self.assertEqual(
+            session.digest(), state_digest([replace(NOTE, velocity=127)], [replace(SPAN, end_tick=960)])
+        )
+        with self.assertRaises(ValueError):
+            session.apply(EditOp("move_fx_span", fx_id="fx1", start_tick=960))
+        self.assertEqual(session.fx_spans(), [replace(SPAN, end_tick=960)])
+        self.assertTrue(session.undo())
+        self.assertTrue(session.undo())
+        self.assertEqual(session.fx_spans(), [SPAN])
+        self.assertTrue(session.undo())
+        self.assertEqual(session.fx_spans(), [])
+        self.assertEqual(session.digest(), start)
+        self.assertTrue(session.redo())
+        session.apply(EditOp("delete_fx_span", fx_id="fx1"))
+        self.assertFalse(session.redo())
+        self.assertEqual(session.fx_spans(), [])
+        based = EditSession([], [SPAN])
+        based.apply(EditOp("delete_fx_span", fx_id="fx1"))
+        based.undo()
+        self.assertEqual(based.fx_spans(), [SPAN])
+
+    def test_log_round_trip(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "edits.jsonl"
+            ops = [
+                ADD,
+                ADD_SPAN,
+                EditOp("add_fx_span", fx_span=TRACK_SPAN),
+                EditOp("move_fx_span", fx_id="fx2", scope="group"),
+                EditOp("delete_fx_span", fx_id="fx1"),
+            ]
+            save_ops(path, ops)
+            self.assertEqual(load_ops(path), ops)
+            self.assertNotIn(b"null", path.read_bytes())

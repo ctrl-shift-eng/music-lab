@@ -62,6 +62,14 @@ _RULES = {
         r"Way|Pl|Place|Cir|Circle|Pkwy|Parkway|Ter|Terrace|Trl|Trail|Hwy|Highway)\b\.?"
     ),
 }
+# Scan every ref except the docs-only ai-docs branch and local tool checkpoints.
+# The --exclude options must come before --all to apply to it.
+_HISTORY_REFS = (
+    "--exclude=refs/heads/ai-docs",
+    "--exclude=refs/remotes/*/ai-docs",
+    "--exclude=refs/t3/*",
+    "--all",
+)
 _LFS = re.compile(r"(?:^|\s)(?:filter|diff|merge)=lfs(?:\s|$)", re.IGNORECASE)
 _EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55\ufe0f\u20e3]")
 
@@ -183,7 +191,7 @@ def _git_checks(root: Path, scan_commits: bool) -> list[str]:
 
     inspect("index", _git(root, "ls-files", "--stage", "-z"))
     if scan_commits:
-        log = _git(root, "log", "--all", "-z", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B")
+        log = _git(root, "log", *_HISTORY_REFS, "-z", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B")
         for record in log.split(b"\0"):
             if not record:
                 continue

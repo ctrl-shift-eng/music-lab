@@ -232,3 +232,37 @@ class ProvenanceTests(unittest.TestCase):
         findings = scan_repository(self.root)
         self.assertTrue(any("street address" in hit for hit in findings))
         self.assertTrue(any("test.wav" in hit for hit in findings))
+
+    def test_history_scope_skips_docs_branch_and_tool_checkpoints(self):
+        self.git("init", "-b", "main")
+        (self.root / "README.md").write_text("Clean", encoding="utf-8")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "Initial example")
+        zip_text = "Columbus, OH " + "43215"
+
+        def commit_on(branch, orphan=False):
+            self.git("checkout", "--orphan" if orphan else "-b", branch)
+            (self.root / "notes.txt").write_text(zip_text, encoding="utf-8")
+            self.git("add", "notes.txt")
+            self.git("commit", "-m", f"Commit on {branch}")
+            self.git("rm", "-q", "notes.txt")
+            self.git("commit", "-m", "Clean up")
+            self.git("checkout", "-q", "main")
+
+        commit_on("ai-docs", orphan=True)
+        commit_on("scratch")
+        tip = subprocess.run(
+            ["git", "-C", self.root, "rev-parse", "scratch"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.git("update-ref", "refs/remotes/origin/ai-docs", "ai-docs")
+        self.git("update-ref", "refs/t3/checkpoints/example/0", tip)
+        self.git("branch", "-D", "scratch")
+        self.assertEqual(scan_repository(self.root), [])
+
+        for ref in ["refs/heads/feature", "refs/tags/v0", "refs/remotes/origin/main"]:
+            with self.subTest(ref=ref):
+                self.git("update-ref", ref, tip)
+                self.assertTrue(any("ZIP code" in hit for hit in scan_repository(self.root)))
+                self.git("update-ref", "-d", ref)
+        self.assertEqual(scan_repository(self.root), [])
