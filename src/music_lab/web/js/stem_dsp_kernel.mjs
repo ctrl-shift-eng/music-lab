@@ -453,10 +453,18 @@ class SpanNode {
   }
 }
 
-/** True when an FX span targets a stem, like StemAudio.targeted_by. */
-export function stemTargetedBy(stem, span) {
+/**
+ * True when an FX span targets a stem, like StemAudio.targeted_by. The
+ * workbench names a stem "stem:<stem_id>". A bare stem id or name from older
+ * logs still matches, unless midiTracks (a Set of MIDI track names) holds it:
+ * then it means that MIDI track only.
+ */
+export function stemTargetedBy(stem, span, midiTracks = null) {
   if (span.group !== stem.group) return false;
-  return span.scope === "group" || span.track === stem.stem_id || span.track === stem.name;
+  if (span.scope === "group") return true;
+  if (typeof span.track === "string" && span.track.startsWith("stem:")) return span.track === `stem:${stem.stem_id}`;
+  if (midiTracks && midiTracks.has(span.track)) return false;
+  return span.track === stem.stem_id || span.track === stem.name;
 }
 
 /**
@@ -464,8 +472,9 @@ export function stemTargetedBy(stem, span) {
  * left and right are Float32Array or any indexable sample arrays.
  */
 export class StemFxChain {
-  constructor(stem, effects, timing) {
+  constructor(stem, effects, timing, { midiTracks = null } = {}) {
     this.stem = stem;
+    this.midiTracks = midiTracks instanceof Set ? midiTracks : midiTracks ? new Set(midiTracks) : null;
     this.effects = effects instanceof Map ? effects : new Map(effects.map((e) => [e.id, e]));
     this.timing = timing;
     this.source = new SourceNode(stem.left, stem.right);
@@ -479,7 +488,7 @@ export class StemFxChain {
     const active = spans
       .filter((span) => {
         const effect = this.effects.get(span.effect);
-        return effect && stemTargetedBy(this.stem, span) && effect.stem_dsp_mode in STEM_STAGES;
+        return effect && stemTargetedBy(this.stem, span, this.midiTracks) && effect.stem_dsp_mode in STEM_STAGES;
       })
       .sort((p, q) => {
         const sp = STEM_STAGES[this.effects.get(p.effect).stem_dsp_mode];
@@ -570,7 +579,8 @@ export function frameTick(timing, transport, frame) {
 function resampleLinear(samples, ratio) {
   const count = samples.length;
   if (count === 0) return new Float32Array(0);
-  const size = Math.max(1, Math.round(count / ratio));
+  // Half-up rounding, the same as wav_render._resample.
+  const size = Math.max(1, Math.floor(count / ratio + 0.5));
   const last = count - 1;
   const out = new Float32Array(size);
   for (let i = 0; i < size; i += 1) {
@@ -603,7 +613,7 @@ export function decodeWavStereo(arrayBuffer, targetRate = null) {
       if (size < 16 || body + 16 > view.byteLength) throw new Error("invalid WAV fmt chunk");
       let code = view.getUint16(body, true);
       if (code === 0xfffe) {
-        if (size < 40) throw new Error("invalid extensible WAV fmt chunk");
+        if (size < 40 || body + 40 > view.byteLength) throw new Error("invalid extensible WAV fmt chunk");
         code = view.getUint16(body + 24, true);
       }
       fmt = {
@@ -633,7 +643,7 @@ export function decodeWavStereo(arrayBuffer, targetRate = null) {
   const read = (at) => {
     if (float) {
       const v = bits === 32 ? view.getFloat32(at, true) : view.getFloat64(at, true);
-      return Number.isNaN(v) ? 0 : v;
+      return Number.isFinite(v) ? v : 0; // NaN and +-Infinity become silence.
     }
     if (bits === 8) return (view.getUint8(at) - 128) / 128;
     if (bits === 16) return view.getInt16(at, true) / 32768;

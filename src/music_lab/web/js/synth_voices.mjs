@@ -18,6 +18,10 @@ export const PERCUSSION_CHANNEL = 9;
 export const PARTIALS = Object.freeze([1.0, 0.42, 0.24, 0.13, 0.07, 0.04]);
 export const ADSR = Object.freeze({ attack: 0.005, decay: 0.12, sustain: 0.6, release: 0.08 });
 const DRUM_FADE_SECONDS = 0.004;
+/** The fade that chokes a melodic release at a later Mute start, like wav_render.MUTE_FADE_SEC. */
+export const MUTE_FADE_SECONDS = 0.004;
+/** Neutral strip values: CC7, CC11, CC10 and pitch bend. */
+export const CONTROL_DEFAULTS = Object.freeze({ volume: 127, expression: 127, pan: 64, bend: 0 });
 
 // Pure helpers.
 
@@ -179,7 +183,24 @@ export function midiFrequency(pitch) {
 
 function targets(span, track, group) {
   if (span.group !== group) return false;
-  return span.scope === "group" || span.track === track;
+  if (span.scope === "group") return true;
+  return span.track === track && !String(span.track).startsWith("stem:");
+}
+
+/**
+ * Samples from a note's start to the first later Mute that targets it, or
+ * Infinity; wav_render._Synth.mute_cut. A drum tail or a melodic release
+ * never rings into a Mute that starts after the note.
+ */
+export function muteCutSamples(note, group, spans, timing, effects) {
+  const start = timing.sample(note.start_tick);
+  let cut = Infinity;
+  for (const span of spans) {
+    if (!targets(span, note.track, group)) continue;
+    if (effects.get(span.effect)?.stem_dsp_mode !== "gain_ramp_silence") continue;
+    if (note.start_tick < span.start_tick) cut = Math.min(cut, timing.sample(span.start_tick) - start);
+  }
+  return cut;
 }
 
 /**
@@ -225,8 +246,12 @@ class Bus {
   }
 }
 
+function cancelParam(param, when) {
+  param.cancelScheduledValues(when);
+}
+
 /** One track's strip: level (CC7 x CC11), equal-power pan and pitch bend. */
-class TrackStrip {
+export class TrackStrip {
   constructor(ctx, bus) {
     this.level = ctx.createGain();
     this.panner = ctx.createStereoPanner();
@@ -254,6 +279,23 @@ class TrackStrip {
       else this.expression = control.value;
       this.level.gain.setValueAtTime((this.volume * this.expression) / 16129, when);
     }
+  }
+
+  /** Drop level, pan and bend automation scheduled at or after when. */
+  cancelAfter(when) {
+    cancelParam(this.level.gain, when);
+    cancelParam(this.panner.pan, when);
+    for (const voice of this.voices) if (voice.osc) cancelParam(voice.osc.detune, when);
+  }
+
+  /** Return to neutral at when: full volume and expression, centre pan, no bend. */
+  reset(when) {
+    this.volume = CONTROL_DEFAULTS.volume;
+    this.expression = CONTROL_DEFAULTS.expression;
+    this.bend = CONTROL_DEFAULTS.bend;
+    this.level.gain.setValueAtTime(1, when);
+    this.panner.pan.setValueAtTime(0, when);
+    for (const voice of this.voices) voice.osc?.detune.setValueAtTime(0, when);
   }
 }
 
@@ -315,16 +357,19 @@ export class SynthVoices {
   }
 
   /**
-   * Schedule a note. group is "percussion" or "melodic". For drums,
-   * cutSeconds chokes the shot (Mute and Short); melodic notes play
-   * durationSec plus the release tail.
+   * Schedule a note. group is "percussion" or "melodic". cutSeconds chokes
+   * the sound: a drum shot under Mute or Short, or a melodic release that
+   * would ring into a later Mute (a 4 ms fade ends at the cut). Melodic
+   * notes otherwise play durationSec plus the release tail. lap tags the
+   * voice with the loop lap it belongs to, for live re-evaluation.
    */
-  scheduleNote(note, when, durationSec, group, { cutSeconds = Infinity } = {}) {
+  scheduleNote(note, when, durationSec, group, { cutSeconds = Infinity, lap = null } = {}) {
     const strip = this.strip(note.track, group);
     const drum = note.channel === PERCUSSION_CHANNEL || group === "percussion";
+    if (!drum && !(cutSeconds > 0)) return null;
     const env = this.ctx.createGain();
     env.connect(strip.level);
-    const voice = { note, group, start: when, env, osc: null, source: null, strip, stopAt: when };
+    const voice = { note, group, lap, start: when, endAt: when + durationSec, env, osc: null, source: null, strip, stopAt: when };
     if (drum) {
       const buffer = this.shot(note.pitch);
       const length = buffer.duration;
@@ -359,11 +404,27 @@ export class SynthVoices {
       osc.connect(filter);
       filter.connect(env);
       const peak = (MIDI_BUS_GAIN * 0.22 * note.velocity) / 127;
+      const held = Math.max(1 / this.ctx.sampleRate, durationSec);
+      const natural = held + ADSR.release;
       env.gain.setValueAtTime(0, when);
-      for (const [offset, level] of adsrPoints(Math.max(1 / this.ctx.sampleRate, durationSec), peak).slice(1)) {
-        env.gain.linearRampToValueAtTime(level, when + offset);
+      let stopAt = when + durationSec + ADSR.release + 0.01;
+      if (cutSeconds < natural) {
+        // Trace the envelope up to the fade start, then fade to zero at the cut.
+        const rate = this.ctx.sampleRate;
+        const fadeStart = Math.max(0, cutSeconds - MUTE_FADE_SECONDS);
+        for (const [offset, level] of adsrPoints(held, peak).slice(1)) {
+          if (offset >= fadeStart) break;
+          env.gain.linearRampToValueAtTime(level, when + offset);
+        }
+        const level = adsrLevel(fadeStart * rate, held * rate, rate) * peak;
+        env.gain.linearRampToValueAtTime(level, when + fadeStart);
+        env.gain.linearRampToValueAtTime(0, when + cutSeconds);
+        stopAt = when + cutSeconds;
+      } else {
+        for (const [offset, level] of adsrPoints(held, peak).slice(1)) {
+          env.gain.linearRampToValueAtTime(level, when + offset);
+        }
       }
-      const stopAt = when + durationSec + ADSR.release + 0.01;
       osc.start(when);
       osc.stop(stopAt);
       voice.osc = osc;
@@ -411,6 +472,11 @@ export class SynthVoices {
     voice.stopAt = Math.min(voice.stopAt, at + fade);
   }
 
+  /** Voices sounding at when: started and not yet stopped. */
+  activeVoices(when) {
+    return [...this.voices].filter((voice) => voice.start <= when && voice.stopAt > when);
+  }
+
   /** Choke sounding voices that a new Mute targets: group and optional track. */
   chokeWhere({ group, track = null }, when) {
     for (const voice of [...this.voices]) {
@@ -420,8 +486,12 @@ export class SynthVoices {
     }
   }
 
-  /** Drop voices scheduled to start after when (live re-evaluation). */
+  /**
+   * Drop voices scheduled to start after when, and strip automation
+   * (level, pan, bend) scheduled at or after when (live re-evaluation).
+   */
   cancelAfter(when) {
+    for (const strip of this.strips.values()) strip.cancelAfter(when);
     for (const voice of [...this.voices]) {
       if (voice.start > when) {
         try {
@@ -434,9 +504,13 @@ export class SynthVoices {
     }
   }
 
-  /** Stop and drop every voice now. */
+  /** Stop and drop every voice now, and return every strip to neutral. */
   allNotesOff() {
     const now = this.ctx.currentTime;
+    for (const strip of this.strips.values()) {
+      strip.cancelAfter(now);
+      strip.reset(now);
+    }
     for (const voice of [...this.voices]) {
       if (voice.start > now) {
         try {

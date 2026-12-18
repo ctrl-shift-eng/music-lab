@@ -21,6 +21,14 @@ _NAME_TOKEN = re.compile(_TRACK_RULES["name_token_pattern"])
 _PERCUSSION_TOKENS = frozenset(_TRACK_RULES["percussion_name_tokens"])
 _PERCUSSION_CHANNEL = _TRACK_RULES["percussion_channel_index"]
 GENERATED_TRACK = _TRACK_RULES["generated_percussion_track"]
+# A single-track span aimed at a WAV stem names it "stem:<stem_id>", so a
+# MIDI track and a stem that share a name ("Bass") stay apart. Such a span
+# never touches MIDI notes and never generates notes.
+STEM_TARGET_PREFIX = "stem:"
+
+
+def is_stem_target(track: str | None) -> bool:
+    return isinstance(track, str) and track.startswith(STEM_TARGET_PREFIX)
 _GENERATED_CHANNEL = _TRACK_RULES["generated_percussion_channel_index"]
 _STAGES = tuple(SPEC["evaluation"]["stages"])
 
@@ -140,20 +148,24 @@ class _Context:
         return 0
 
     def targets(self, span: FxSpan, note: NoteEvent) -> bool:
-        if span.scope == "track" and note.track != span.track:
+        if span.scope == "track" and (note.track != span.track or is_stem_target(span.track)):
             return False
         return self.group(note.track) == span.group
 
+    def _track_matches(self, span: FxSpan) -> bool:
+        """A single-track span reaches its MIDI track only when the groups agree."""
+        assert span.track is not None
+        return not is_stem_target(span.track) and self.group(span.track) == span.group
+
     def target_tracks(self, span: FxSpan) -> list[str]:
         if span.scope == "track":
-            assert span.track is not None
-            return [span.track]
+            return [span.track] if self._track_matches(span) else []  # type: ignore[list-item]
         return sorted(track for track, group in self.groups.items() if group == span.group)
 
-    def generator_track(self, span: FxSpan) -> str:
+    def generator_track(self, span: FxSpan) -> str | None:
+        """The track generated notes go to, or None when the span generates nothing."""
         if span.scope == "track":
-            assert span.track is not None
-            return span.track
+            return span.track if self._track_matches(span) else None
         tracks = self.target_tracks(span)
         return tracks[0] if tracks else GENERATED_TRACK
 
@@ -180,6 +192,8 @@ def _inside(span: FxSpan, tick: int) -> bool:
 def _perc_follow(ctx: _Context, span: FxSpan, notes: list[NoteEvent]) -> list[NoteEvent]:
     params = EFFECTS[span.effect]["params"]
     track = ctx.generator_track(span)
+    if track is None:
+        return notes
     onsets: dict[int, int] = {}
     for note in ctx.source:
         if ctx.group(note.track) == "melodic" and _inside(span, note.start_tick):
@@ -209,6 +223,8 @@ def _perc_follow(ctx: _Context, span: FxSpan, notes: list[NoteEvent]) -> list[No
 def _kick_snare_fill(ctx: _Context, span: FxSpan, notes: list[NoteEvent]) -> list[NoteEvent]:
     params = EFFECTS[span.effect]["params"]
     track = ctx.generator_track(span)
+    if track is None:
+        return notes
     steps = ctx.grid(span)
     count = len(steps)
     rng = mulberry32(span.seed)
@@ -245,6 +261,8 @@ def _kick_snare_fill(ctx: _Context, span: FxSpan, notes: list[NoteEvent]) -> lis
 def _hat_groove(ctx: _Context, span: FxSpan, notes: list[NoteEvent]) -> list[NoteEvent]:
     params = EFFECTS[span.effect]["params"]
     track = ctx.generator_track(span)
+    if track is None:
+        return notes
     rng = mulberry32(span.seed)
     swing = ctx.step // params["swing_divisor"]
     for step in ctx.grid(span):
@@ -595,8 +613,15 @@ def evaluate_punch_fx(
         raise ValueError("duplicate fx_id")
     for span in spans:
         if span.effect in ("perc_follow", "perc_kick_snare_fill", "perc_hat_groove"):
-            track = ctx.generator_track(span)
-            ctx.groups.setdefault(track, "percussion")
+            # A new track name becomes a percussion track. An existing track
+            # keeps its group, and a mismatched group or a stem gets no notes.
+            if span.scope == "track":
+                if not is_stem_target(span.track):
+                    ctx.groups.setdefault(span.track, "percussion")  # type: ignore[arg-type]
+            else:
+                track = ctx.generator_track(span)
+                if track is not None:
+                    ctx.groups.setdefault(track, "percussion")
     for stage in _STAGES:
         for span in spans:
             runner = _HANDLERS[span.effect].get(stage)

@@ -27,7 +27,7 @@ test("golden file covers the spec version and every effect", () => {
   assert.equal(golden.schema, "music-lab.punch-fx-golden");
   assert.equal(golden.spec_version, spec.version);
   assert.equal(golden.prng.length, 6);
-  assert.equal(golden.cases.length, 36);
+  assert.equal(golden.cases.length, 39);
   const covered = new Set(golden.cases.flatMap((c) => c.fx_spans.map((s) => s.effect)));
   for (const effect of spec.effects) assert.ok(covered.has(effect.id), effect.id);
 });

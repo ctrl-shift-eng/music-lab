@@ -2,6 +2,13 @@
 
 It binds to 127.0.0.1 by default. Every error is a JSON object with an
 "error" field and never a stack trace.
+
+The server has no authentication. On every bind it accepts only Host
+headers it knows: the loopback names, a concrete bind address, and names
+added with allowed_hosts (--allow-host). That blocks DNS rebinding. A
+mutation (any method but GET and HEAD) with an Origin header must come from
+one of those host names too, so another site cannot post edits through a
+user's browser.
 """
 
 import json
@@ -11,7 +18,7 @@ import shutil
 import socket
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +39,8 @@ KIT_ROOT = Path(__file__).resolve().parents[2] / "vendor" / "cse-kit"
 KIT_DIR_ENV = "MUSIC_LAB_KIT_DIR"
 KIT_PREFIX = "/vendor/cse-kit/"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
+_SAFE_METHODS = ("GET", "HEAD")
 _TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -101,6 +110,24 @@ def _host_name(header: str) -> str:
     return header.rsplit(":", 1)[0] if header.count(":") == 1 else header
 
 
+def _normal_host(host: str) -> str:
+    return host.strip().strip("[]").rstrip(".").lower()
+
+
+def allowed_host_names(bind_host: str, extra: Iterable[str] = ()) -> frozenset[str]:
+    """Host header names a server accepts: loopback, a concrete bind address, extras."""
+    names = set(LOOPBACK_HOSTS)
+    bound = _normal_host(bind_host)
+    if bound not in WILDCARD_HOSTS:
+        names.add(bound)
+    for host in extra:
+        name = _normal_host(_host_name(host.strip()))
+        if not name or name in WILDCARD_HOSTS:
+            raise ValueError(f"invalid allowed host: {host!r}")
+        names.add(name)
+    return frozenset(names)
+
+
 class MusicLabServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
@@ -108,7 +135,9 @@ class MusicLabServer(ThreadingHTTPServer):
     def __init__(
         self, session: LocalSession, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         *, quiet: bool = False, web_root: Path = WEB_ROOT, kit_root: Path | None = None,
+        allowed_hosts: Iterable[str] = (),
     ) -> None:
+        self.allowed_hosts = allowed_host_names(host, allowed_hosts)
         if ":" in host:
             self.address_family = socket.AF_INET6
         super().__init__((host, port), MusicLabHandler)
@@ -173,7 +202,8 @@ class MusicLabHandler(BaseHTTPRequestHandler):
             if disposition:
                 self.send_header("Content-Disposition", disposition)
             self.end_headers()
-            shutil.copyfileobj(source, self.wfile, 1 << 16)
+            if self.command != "HEAD":
+                shutil.copyfileobj(source, self.wfile, 1 << 16)
 
     def _error(self, status: HTTPStatus, message: str, **extra: object) -> None:
         self._json(status, {"error": message, **extra})
@@ -183,7 +213,7 @@ class MusicLabHandler(BaseHTTPRequestHandler):
             self._check_host()
             self._route(urlsplit(self.path).path)
         except ApiError as exc:
-            if self.command != "GET":
+            if self.command not in _SAFE_METHODS:
                 self.close_connection = True  # The body may be unread.
             self._error(exc.status, str(exc), **exc.extra)
         except (BrokenPipeError, ConnectionResetError):
@@ -198,15 +228,17 @@ class MusicLabHandler(BaseHTTPRequestHandler):
             for prefix, method, name in _ROUTES
             if path == prefix or (prefix.endswith("/") and path.startswith(prefix) and path != prefix)
         ]
+        # HEAD runs the GET handler; _json and _file send headers only.
+        command = "GET" if self.command == "HEAD" else self.command
         for prefix, method, name in matched:
-            if method == self.command:
+            if method == command:
                 getattr(self, name)(path[len(prefix) :] if prefix.endswith("/") else "")
                 return
         if matched:
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
         if path == "/api" or path.startswith("/api/"):
             raise ApiError(HTTPStatus.NOT_FOUND, "not found")
-        if self.command != "GET":
+        if command != "GET":
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
         if path.startswith(KIT_PREFIX):
             self._static_file(self.server.kit_root, path[len(KIT_PREFIX) :], index=False)
@@ -214,12 +246,20 @@ class MusicLabHandler(BaseHTTPRequestHandler):
             self._static_file(self.server.web_root, path, index=True)
 
     def _check_host(self) -> None:
-        """Refuse other host names on a loopback server (DNS rebinding)."""
-        if not is_loopback(self.server.bind_host):
-            return
+        """Refuse unknown Host names on every bind (DNS rebinding), and
+        cross-origin mutations: an Origin header must name an allowed host."""
+        allowed = self.server.allowed_hosts
         header = self.headers.get("Host", "")
-        if not is_loopback(_host_name(header)):
+        if _normal_host(_host_name(header)) not in allowed:
             raise ApiError(HTTPStatus.FORBIDDEN, "host not allowed")
+        origin = self.headers.get("Origin")
+        if origin is not None and self.command not in _SAFE_METHODS:
+            try:
+                name = urlsplit(origin.strip()).hostname
+            except ValueError:
+                name = None
+            if name is None or _normal_host(name) not in allowed:
+                raise ApiError(HTTPStatus.FORBIDDEN, "origin not allowed")
 
     def _body(self) -> dict[str, object]:
         kind = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
@@ -360,23 +400,25 @@ class MusicLabHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, "name must be a string")
         return name
 
+    # Bakes copy the state under the session lock and render without any
+    # lock, so edits and page loads never wait for a long WAV mix. Each bake
+    # writes an exclusive temporary file and renames it into renders/.
+
     def _bake_midi(self, _: str) -> None:
         body = self._body()
-        with self.server.lock:
-            try:
-                result = self.server.session.bake_midi(self._name(body))
-            except ValueError as exc:
-                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        try:
+            result = self.server.session.bake_midi(self._name(body))
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         self._json(HTTPStatus.OK, result)
 
     def _bake_wav(self, _: str) -> None:
         body = self._body()
         rate = body.get("sample_rate", DEFAULT_SAMPLE_RATE)
-        with self.server.lock:
-            try:
-                result = self.server.session.bake_wav(self._name(body), rate)  # type: ignore[arg-type]
-            except ValueError as exc:
-                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        try:
+            result = self.server.session.bake_wav(self._name(body), rate)  # type: ignore[arg-type]
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         self._json(HTTPStatus.OK, result)
 
 
@@ -387,6 +429,13 @@ def make_server(
     *,
     quiet: bool = False,
     kit_root: Path | None = None,
+    allowed_hosts: Iterable[str] = (),
 ) -> MusicLabServer:
-    """A server for session. kit_root defaults to resolve_kit_root()."""
-    return MusicLabServer(session, host, port, quiet=quiet, kit_root=kit_root)
+    """A server for session. kit_root defaults to resolve_kit_root().
+
+    allowed_hosts adds Host header names to accept, for example the name a
+    reverse proxy forwards, beside the loopback names and a concrete bind address.
+    """
+    return MusicLabServer(
+        session, host, port, quiet=quiet, kit_root=kit_root, allowed_hosts=allowed_hosts
+    )

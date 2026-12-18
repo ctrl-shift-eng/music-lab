@@ -380,3 +380,41 @@ class ValidationTests(unittest.TestCase):
         ]:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 ControlEvent(*args)
+
+
+class TargetDisambiguationTests(unittest.TestCase):
+    """C10 and C11: stem targets and mismatched single-track generators."""
+
+    def notes(self):
+        return [drum("k", 36, 0), drum("s", 38, 480), keys("b", 40, 0, track="Bass"), keys("p", 60, 960)]
+
+    def test_percussion_generators_on_a_melodic_track_make_no_notes(self):
+        base = rows(bake(self.notes(), []))
+        for effect in ("perc_follow", "perc_kick_snare_fill", "perc_hat_groove"):
+            with self.subTest(effect=effect):
+                baked = bake(self.notes(), [span(effect, 0, 1920, seed=3, track="Bass")])
+                self.assertEqual(rows(baked), base)
+                self.assertFalse(any(n.channel == 0 and n.track == "Bass" and n.pitch in (36, 38, 42, 46) for n in baked.notes))
+        # With a group Mute, no percussion note survives the window.
+        baked = bake(
+            self.notes(),
+            [span("perc_hat_groove", 0, 1920, seed=3, track="Bass", fx_id="h"), span("perc_mute", 0, 1920, fx_id="m")],
+        )
+        self.assertEqual({n.track for n in baked.notes}, {"Bass", "Keys"})
+        self.assertEqual(curve(bake(self.notes(), [span("perc_pan_alternate", 0, 960, track="Keys")])), [])
+        # A new track name still becomes a generated percussion track.
+        made = bake(self.notes(), [span("perc_hat_groove", 0, 480, seed=3, track="Perc 2")])
+        self.assertTrue(any(n.track == "Perc 2" and n.channel == 9 for n in made.notes))
+
+    def test_stem_targets_never_touch_midi(self):
+        notes = self.notes()
+        base = bake(notes, [])
+        for effect in ("mel_mute", "mel_stutter", "mel_pan_sweep", "mel_octave_down"):
+            with self.subTest(effect=effect):
+                baked = bake(notes, [span(effect, 0, 1920, track="stem:bass")])
+                self.assertEqual((baked.notes, baked.controls), (base.notes, base.controls))
+        baked = bake(notes, [span("perc_hat_groove", 0, 960, track="stem:bass")])
+        self.assertEqual(baked.notes, base.notes)
+        # The MIDI track named Bass is still reachable by its own name.
+        muted = bake(notes, [span("mel_mute", 0, 1920, track="Bass")])
+        self.assertNotIn("b", [n.note_id for n in muted.notes])

@@ -332,3 +332,107 @@ class KitDirTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostOriginAndHeadTests(unittest.TestCase):
+    """C14 and C21: Host allowlist on every bind, Origin on mutations, HEAD, linked renders."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "session"
+        create_demo_session(self.root)
+
+    def start(self, host="127.0.0.1", **options):
+        server = make_server(LocalSession(self.root, demo=True), host, 0, quiet=True, **options)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        self.addCleanup(stop)
+        return server
+
+    def request(self, server, method, path, *, host=None, origin=None, body=None):
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+        self.addCleanup(connection.close)
+        headers = {"Host": host or f"127.0.0.1:{server.port}"}
+        if origin is not None:
+            headers["Origin"] = origin
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=data, headers=headers)
+        response = connection.getresponse()
+        return response, response.read()
+
+    def test_allowed_host_names(self):
+        from music_lab.server import allowed_host_names
+
+        self.assertEqual(allowed_host_names("0.0.0.0"), frozenset({"127.0.0.1", "localhost", "::1"}))
+        self.assertEqual(allowed_host_names("::"), frozenset({"127.0.0.1", "localhost", "::1"}))
+        self.assertIn("192.0.2.5", allowed_host_names("192.0.2.5"))
+        self.assertIn("fd00::5", allowed_host_names("[fd00::5]"))
+        self.assertIn("music.example", allowed_host_names("0.0.0.0", ["Music.Example:443"]))
+        for bad in ("", "0.0.0.0", "::"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                allowed_host_names("127.0.0.1", [bad])
+
+    def test_wildcard_bind_still_checks_host(self):
+        server = self.start("0.0.0.0", allowed_hosts=["music.example"])
+        self.assertEqual(self.request(server, "GET", "/api/health", host="attacker.example")[0].status, 403)
+        self.assertEqual(self.request(server, "GET", "/api/health", host="rebind.example:8765")[0].status, 403)
+        self.assertEqual(self.request(server, "GET", "/api/health")[0].status, 200)
+        self.assertEqual(self.request(server, "GET", "/api/health", host="localhost")[0].status, 200)
+        self.assertEqual(self.request(server, "GET", "/api/health", host="music.example:443")[0].status, 200)
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.putrequest("GET", "/api/health", skip_host=True)
+        connection.endheaders()
+        response = connection.getresponse()
+        self.assertEqual((response.status, json.loads(response.read())), (403, {"error": "host not allowed"}))
+
+    def test_cross_origin_mutations_are_refused(self):
+        server = self.start(allowed_hosts=["music.example"])
+        op = {"op": {"op": "delete_fx_span", "fx_id": "missing"}}
+        for origin in ("http://attacker.example", "null", "http://127.0.0.1.attacker.example:80", "not a url"):
+            with self.subTest(origin=origin):
+                response, payload = self.request(server, "POST", "/api/ops", origin=origin, body=op)
+                self.assertEqual((response.status, json.loads(payload)), (403, {"error": "origin not allowed"}))
+        response, _ = self.request(server, "POST", "/api/bake/midi", origin="http://attacker.example", body={})
+        self.assertEqual(response.status, 403)
+        self.assertFalse((self.root / "renders").exists())
+        # Same-origin and allowed-host origins reach the handler (400: the span is missing).
+        for origin in (f"http://127.0.0.1:{server.port}", "http://localhost:1", "https://music.example", None):
+            with self.subTest(origin=origin):
+                self.assertEqual(self.request(server, "POST", "/api/ops", origin=origin, body=op)[0].status, 400)
+        # A read with a foreign Origin is still served: the browser enforces CORS on reads.
+        self.assertEqual(self.request(server, "GET", "/api/health", origin="http://attacker.example")[0].status, 200)
+
+    def test_head_answers_get_routes_without_a_body(self):
+        server = self.start()
+        for path in ("/api/health", "/api/session", "/", "/js/app.mjs"):
+            with self.subTest(path=path):
+                response, payload = self.request(server, "HEAD", path)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(payload, b"")
+                self.assertGreater(int(response.getheader("Content-Length")), 0)
+        self.assertEqual(self.request(server, "HEAD", "/api/ops")[0].status, 405)
+        self.assertEqual(self.request(server, "HEAD", "/api/renders/missing.mid")[0].status, 404)
+        baked = json.loads(self.request(server, "POST", "/api/bake/midi", body={"name": "head"})[1])
+        response, payload = self.request(server, "HEAD", baked["download_url"])
+        self.assertEqual((response.status, payload), (200, b""))
+        self.assertEqual(response.getheader("Content-Disposition"), 'attachment; filename="head.mid"')
+
+    def test_linked_renders_directory_answers_not_found(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "x.mid").write_bytes(b"MThd")
+        os.symlink(outside, self.root / "renders")
+        server = self.start()
+        response, payload = self.request(server, "GET", "/api/renders/x.mid")
+        self.assertEqual((response.status, json.loads(payload)), (404, {"error": "unknown render"}))

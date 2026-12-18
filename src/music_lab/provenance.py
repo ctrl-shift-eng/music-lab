@@ -75,8 +75,9 @@ _HISTORY_REFS = (
 _LFS = re.compile(r"(?:^|\s)(?:filter|diff|merge)=lfs(?:\s|$)", re.IGNORECASE)
 # Binary assets of the pinned CSE Kit pass only when the kit's own
 # manifest.json and cse-kit.lock.json list the same SHA-256 for the exact
-# bytes, the lock vouches for the manifest, and the file starts with the
-# signature of its format. Any other binary file is still rejected.
+# bytes, the lock vouches for the manifest, the lock itself is an approved
+# release lock (below), and the file starts with the signature of its
+# format. Any other binary file is still rejected.
 _KIT_ROOT = ("vendor", "cse-kit")
 _KIT_MANIFEST = "vendor/cse-kit/manifest.json"
 _KIT_LOCK = "vendor/cse-kit/cse-kit.lock.json"
@@ -87,6 +88,17 @@ _KIT_MAGIC = {
     ".png": (b"\x89PNG\r\n\x1a\n",),
     ".pdf": (b"%PDF-",),
 }
+# SHA-256 of every approved vendor/cse-kit/cse-kit.lock.json. The manifest
+# and the lock sit beside the binaries they vouch for, so a commit could
+# edit all three together; this constant is the independent anchor. When
+# scripts/pin_cse_kit.py pins a new release, it prints the new lock digest:
+# add it here in the same commit and keep the older digests for history.
+_APPROVED_KIT_LOCKS: frozenset[str] = frozenset(
+    {
+        # CSE Kit v1.0.1, runtime subset (examples/, guide/, standalone/ omitted).
+        "3e1cdf6b214ef1e1f89509f8a92342dcbb3f3e80bd2f73219a299d3f6788c02b",
+    }
+)
 _EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55\ufe0f\u20e3]")
 
 
@@ -132,8 +144,14 @@ def _json_files(data: bytes | None) -> dict[str, str]:
     }
 
 
-def kit_hashes(manifest: bytes | None, lock: bytes | None) -> dict[str, str]:
-    """Binary kit hashes that the manifest and the lock both vouch for."""
+def kit_hashes(
+    manifest: bytes | None,
+    lock: bytes | None,
+    approved_locks: frozenset[str] | set[str] = _APPROVED_KIT_LOCKS,
+) -> dict[str, str]:
+    """Binary kit hashes that the manifest and an approved lock both vouch for."""
+    if lock is None or hashlib.sha256(lock).hexdigest() not in approved_locks:
+        return {}
     locked = _json_files(lock)
     if manifest is None or locked.get("manifest.json") != hashlib.sha256(manifest).hexdigest():
         return {}
@@ -186,9 +204,11 @@ def _read_regular(file: Path) -> bytes | None:
     return file.read_bytes() if file.is_file() and not file.is_symlink() else None
 
 
-def _worktree(root: Path) -> list[str]:
+def _worktree(root: Path, approved_locks: frozenset[str] | set[str]) -> list[str]:
     findings: list[str] = []
-    kit = kit_hashes(_read_regular(root / _KIT_MANIFEST), _read_regular(root / _KIT_LOCK))
+    kit = kit_hashes(
+        _read_regular(root / _KIT_MANIFEST), _read_regular(root / _KIT_LOCK), approved_locks
+    )
     for directory, dirs, files in os.walk(root, onerror=_walk_error):
         for name in sorted(dirs + files):
             file = Path(directory) / name
@@ -231,9 +251,11 @@ def _commit_checks(metadata: str) -> list[str]:
     return problems
 
 
-def _git_checks(root: Path, scan_commits: bool) -> list[str]:
+def _git_checks(
+    root: Path, scan_commits: bool, approved_locks: frozenset[str] | set[str]
+) -> list[str]:
     findings: list[str] = []
-    seen: set[tuple[str, bytes, bytes]] = set()
+    seen: set[tuple[str, bytes, bytes, bytes, bytes]] = set()
 
     def inspect(source: str, entries: bytes) -> None:
         rows = []
@@ -246,16 +268,22 @@ def _git_checks(root: Path, scan_commits: bool) -> list[str]:
             rows.append((raw_path.decode("utf-8"), mode, oid))
         # Kit binaries are verified against the manifest and lock of the
         # same tree: the index, or the commit being scanned.
-        blobs = {
-            name: _git(root, "cat-file", "blob", oid.decode())
+        anchors = {
+            name: oid
             for name, mode, oid in rows
             if name in (_KIT_MANIFEST, _KIT_LOCK) and mode in (b"100644", b"100755")
         }
-        kit = kit_hashes(blobs.get(_KIT_MANIFEST), blobs.get(_KIT_LOCK))
+        blobs = {name: _git(root, "cat-file", "blob", oid.decode()) for name, oid in anchors.items()}
+        kit = kit_hashes(blobs.get(_KIT_MANIFEST), blobs.get(_KIT_LOCK), approved_locks)
+        # A kit binary passes or fails by the manifest and lock of its own
+        # tree, so its cache key includes them: a blob that passed in one
+        # tree is scanned again in a tree with another (or no) manifest.
+        kit_key = (anchors.get(_KIT_MANIFEST, b""), anchors.get(_KIT_LOCK, b""))
         for name, mode, oid in rows:
-            if (name, mode, oid) in seen:
+            key = (name, mode, oid, *(kit_key if _kit_asset(PurePosixPath(name)) else (b"", b"")))
+            if key in seen:
                 continue
-            seen.add((name, mode, oid))
+            seen.add(key)
             path = PurePosixPath(name)
             problems = _path_checks(path)
             if mode not in (b"100644", b"100755"):
@@ -285,14 +313,23 @@ def _git_checks(root: Path, scan_commits: bool) -> list[str]:
     return findings
 
 
-def scan_repository(root: str | Path, scan_commits: bool = True) -> list[str]:
-    """Return violations. Plain directories receive a filesystem scan only."""
+def scan_repository(
+    root: str | Path,
+    scan_commits: bool = True,
+    *,
+    approved_locks: frozenset[str] | set[str] = _APPROVED_KIT_LOCKS,
+) -> list[str]:
+    """Return violations. Plain directories receive a filesystem scan only.
+
+    approved_locks is the set of trusted kit lock digests; tests inject
+    synthetic ones, the CLI always uses the pinned release locks.
+    """
     directory = Path(root).resolve(strict=True)
     if not directory.is_dir():
         raise ValueError("expected a repository directory")
-    findings = _worktree(directory)
+    findings = _worktree(directory, approved_locks)
     if (directory / ".git").exists():
-        findings.extend(_git_checks(directory, scan_commits))
+        findings.extend(_git_checks(directory, scan_commits, approved_locks))
     return sorted(findings)
 
 

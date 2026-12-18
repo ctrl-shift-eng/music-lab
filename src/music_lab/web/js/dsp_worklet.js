@@ -9,7 +9,7 @@
 // second.
 //
 // Messages in:
-//   { type: "config", effects, ppq, tempo_us }
+//   { type: "config", effects, ppq, tempo_us, midi_tracks }   midi_tracks: MIDI track names
 //   { type: "stems", stems: [{ stem_id, name, group, left, right }] }
 //   { type: "groups", stem_groups: { stem_id: group } }
 //   { type: "spans", lap: null | integer, spans: [...] }   null sets the base spans
@@ -29,6 +29,7 @@ class MusicLabPunchFxProcessor extends AudioWorkletProcessor {
     super();
     this.effects = null;
     this.timing = null;
+    this.midiTracks = new Set();
     this.stems = [];
     this.baseSpans = [];
     this.lapSpans = new Map();
@@ -55,6 +56,7 @@ class MusicLabPunchFxProcessor extends AudioWorkletProcessor {
       case "config":
         this.effects = new Map(message.effects.map((effect) => [effect.id, effect]));
         this.timing = new Timing(message.ppq, message.tempo_us, sampleRate);
+        this.midiTracks = new Set(message.midi_tracks || []);
         this.rebuild();
         break;
       case "stems":
@@ -108,7 +110,7 @@ class MusicLabPunchFxProcessor extends AudioWorkletProcessor {
   chains(spans) {
     if (!this.effects || !this.timing) return [];
     return this.stems.map((stem) => {
-      const chain = new StemFxChain(stem, this.effects, this.timing).setSpans(spans);
+      const chain = new StemFxChain(stem, this.effects, this.timing, { midiTracks: this.midiTracks }).setSpans(spans);
       chain.bus = stem.group === "percussion" ? 0 : 1;
       return chain;
     });

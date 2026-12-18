@@ -70,7 +70,8 @@ export class TimelineCanvas {
     }
   }
 
-  setSession({ ppq, timeSignature, loop, effects }) {
+  setSession({ ppq, timeSignature, loop, effects, stems = [] }) {
+    this.stems = stems;
     this.ppq = ppq;
     this.timeSignature = timeSignature ?? [4, 4];
     this.loop = { ...loop };
@@ -257,7 +258,7 @@ export class TimelineCanvas {
       ctx.setLineDash([]);
       if (selected) ctx.strokeRect(x0 + 1, y + 1, w - 2, h - 2);
       else ctx.strokeRect(Math.round(x0) + 0.5, y + 0.5, Math.max(2, Math.round(w) - 1), h - 1);
-      const labels = blockLabels(span, this.effects.get(span.effect));
+      const labels = blockLabels(span, this.effects.get(span.effect), this.stems);
       this.label(labels, x0, y + BAND, w, h - BAND, selected ? p["on-accent"] : p.ink);
       this.hits.push({ fxId: span.fx_id, x: x0, y, w, h });
     }
@@ -293,7 +294,7 @@ export class TimelineCanvas {
       ctx.setLineDash([4, 3]);
       ctx.strokeRect(Math.round(x0) + 0.5, y + 0.5, Math.max(2, Math.round(w) - 1), h - 1);
       ctx.setLineDash([]);
-      const labels = blockLabels({ ...hold, live: true }, this.effects.get(hold.effect));
+      const labels = blockLabels({ ...hold, live: true }, this.effects.get(hold.effect), this.stems);
       this.label(labels, x0, y, w, h, hold.recording ? p["on-signal"] : p.ink);
     }
   }

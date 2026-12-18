@@ -23,6 +23,7 @@ import {
   packSpans,
   padRows,
   scopeBadge,
+  targetLabel,
   spanEditOp,
   strips,
 } from "../../src/music_lab/web/js/workbench_model.mjs";
@@ -105,8 +106,25 @@ test("strips list MIDI tracks then WAV stems with their link state", () => {
   assert.equal(list[0].detail, "48 notes, ch 10");
   assert.equal(list[2].linked, "Bass");
   assert.equal(list[3].linked, null);
-  assert.equal(list[3].target, "Pad Strings");
+  assert.equal(list[3].target, "stem:pad-strings");
   assert.equal(list[3].detail, "2.0 s, stereo");
+  // C10: the MIDI track Bass and the WAV stem Bass have different targets.
+  assert.equal(list[1].target, "Bass");
+  assert.equal(list[2].target, "stem:bass");
+});
+
+test("stem targets read as the stem name with a WAV tag (C10)", () => {
+  const stems = session.stems;
+  const onStem = { fx_id: "x", effect: "mel_stutter", group: "melodic", scope: "track", track: "stem:bass", start_tick: 0, end_tick: 480 };
+  assert.equal(targetLabel("stem:bass", stems), "Bass (WAV)");
+  assert.equal(targetLabel("stem:pad-strings", new Map([["pad-strings", "Pad Strings"]])), "Pad Strings (WAV)");
+  assert.equal(targetLabel("stem:gone", stems), "gone (WAV)");
+  assert.equal(targetLabel("Bass", stems), "Bass");
+  assert.equal(scopeBadge(onStem, stems), "Track: Bass (WAV)");
+  assert.equal(scopeBadge({ ...onStem, track: "Bass" }, stems), "Track: Bass");
+  assert.match(describeSpan(onStem, effects, 480, [4, 4], stems), /Track: Bass \(WAV\)/);
+  assert.match(describeSpanDetail(onStem, effects, 480, [4, 4], stems), /Track: Bass \(WAV\)/);
+  assert.deepEqual(blockLabels(onStem, effects.get("mel_stutter"), stems)[0], "Stutter · Bass (WAV)");
 });
 
 test("MIDI only badges follow the targeted bus or track", () => {

@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .atomic_io import replace_bytes
 from .edit_log import NoteEvent
 from .punch_fx import ControlEvent, Group, infer_track_groups
 
@@ -259,8 +260,8 @@ def _track_events(
     return [(tick, message) for tick, _, _, message in sorted(events)]
 
 
-def write_midi(path: str | Path, doc: MidiDocument) -> None:
-    """Write a Format 1 SMF file: a tempo track, then one track per name."""
+def encode_midi(doc: MidiDocument) -> bytes:
+    """The bytes of a Format 1 SMF file: a tempo track, then one track per name."""
     numerator, denominator = doc.time_signature
     conductor = [
         (0, _meta(0x51, doc.tempo_us.to_bytes(3, "big"))),
@@ -274,4 +275,9 @@ def write_midi(path: str | Path, doc: MidiDocument) -> None:
         )
         chunks.append(_chunk(events))
     header = b"MThd" + struct.pack(">IHHH", 6, 1, len(chunks), doc.ppq)
-    Path(path).write_bytes(header + b"".join(chunks))
+    return header + b"".join(chunks)
+
+
+def write_midi(path: str | Path, doc: MidiDocument) -> None:
+    """Write a Format 1 SMF file atomically through an exclusive temporary file."""
+    replace_bytes(path, encode_midi(doc))

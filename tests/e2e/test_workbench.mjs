@@ -654,7 +654,50 @@ async function run(args) {
       await page.key("keyUp", "ShiftLeft", 0);
       await page.waitFor(`document.getElementById("scope-group").getAttribute("aria-pressed") === "true"`, "group scope back");
       const op = await waitForEdit(sessionDir, (o) => o.op === "add_fx_span" && o.fx_span.effect === "mel_stutter", "mel_stutter span");
-      assert(op.fx_span.scope === "track" && op.fx_span.track === "Pad Strings", `track span ${JSON.stringify(op.fx_span)}`);
+      assert(op.fx_span.scope === "track" && op.fx_span.track === "stem:pad-strings", `track span ${JSON.stringify(op.fx_span)}`);
+    });
+
+    await check("single-track scope keeps MIDI Bass and WAV Bass apart", async () => {
+      // The WAV stem "Bass" records as stem:bass, the MIDI track "Bass" as Bass.
+      const shiftHold = async () => {
+        await page.key("keyDown", "ShiftLeft", 8);
+        await page.waitFor(`document.getElementById("scope-track").getAttribute("aria-pressed") === "true"`, "Shift scope");
+        await holdKey(page, "Digit2", 400, 8);
+        await page.key("keyUp", "ShiftLeft", 0);
+        await page.waitFor(`document.getElementById("scope-group").getAttribute("aria-pressed") === "true"`, "group scope back");
+      };
+      await page.click('.wb-strip-select[data-strip="wav:bass"]');
+      await shiftHold();
+      const onStem = await waitForEdit(
+        sessionDir, (o) => o.op === "add_fx_span" && o.fx_span.effect === "mel_stutter" && o.fx_span.track === "stem:bass", "stem:bass span",
+      );
+      await page.click('.wb-strip-select[data-strip="midi:Bass"]');
+      await shiftHold();
+      const onMidi = await waitForEdit(
+        sessionDir, (o) => o.op === "add_fx_span" && o.fx_span.effect === "mel_stutter" && o.fx_span.track === "Bass", "MIDI Bass span",
+      );
+      assert(onStem.fx_span.scope === "track" && onMidi.fx_span.scope === "track", "both spans are single-track");
+      await page.waitFor(`document.getElementById("span-list").textContent.includes("Track: Bass (WAV)")`, "stem span label");
+      const probe = await page.evaluate(`(async () => {
+        const { engine } = window.musicLab;
+        const kernel = await import("/js/stem_dsp_kernel.mjs");
+        const mute = (track) => ({ fx_id: "probe", effect: "mel_mute", group: "melodic", scope: "track", track, start_tick: 0, end_tick: engine.loop.end, seed: 1 });
+        const bassNotes = (spans) => engine.fx.evaluate(engine.notes, spans, engine.trackGroups, engine.ppq, { digest: false }).notes.filter((n) => n.track === "Bass").length;
+        const stem = engine.session.stems.find((s) => s.stem_id === "bass");
+        const midi = new Set(engine.midiTrackNames());
+        return {
+          base: bassNotes([]),
+          onStem: bassNotes([mute("stem:bass")]),
+          onMidi: bassNotes([mute("Bass")]),
+          stemHitByStem: kernel.stemTargetedBy(stem, mute("stem:bass"), midi),
+          stemHitByMidi: kernel.stemTargetedBy(stem, mute("Bass"), midi),
+        };
+      })()`);
+      assert(probe.base > 0 && probe.onStem === probe.base, `a stem Mute leaves MIDI Bass alone ${JSON.stringify(probe)}`);
+      assert(probe.onMidi === 0, `a MIDI Bass Mute silences MIDI Bass ${JSON.stringify(probe)}`);
+      assert(probe.stemHitByStem && !probe.stemHitByMidi, `a MIDI Bass span never reaches the WAV stem ${JSON.stringify(probe)}`);
+      const pad = await page.evaluate(`document.querySelector('.wb-strip-select[data-strip^="wav:"][data-strip*="pad"]').dataset.strip`);
+      await page.click(`.wb-strip-select[data-strip="${pad}"]`);
     });
 
     await check("pointer press-and-hold and latch", async () => {
@@ -716,6 +759,7 @@ async function run(args) {
         const t = window.musicLab.timeline;
         const mel = t.layout().lanes.find((l) => l.group === "melodic");
         return {
+          loopEnd: window.musicLab.engine.loop.end,
           live: mel.packed.live.map((p) => p.row),
           pieces: mel.packed.live.map((p) => [p.row, p.hold.effect, p.hold.startTick, p.hold.endTick]),
           recorded: mel.packed.placed.map((p) => p.row),
@@ -726,8 +770,11 @@ async function run(args) {
       await page.key("keyUp", "Digit2");
       await page.tap("Space");
       await page.waitFor(`document.getElementById("transport-state").dataset.state === "stopped"`, "stopped");
-      // A hold that wraps the loop end shows as two pieces that may share a row.
       assert(new Set(lane.pieces.map((p) => p[1])).size === 2, `two live holds ${JSON.stringify(lane)}`);
+      // Keys pressed right after Space land in the start delay: they start at
+      // the loop start and never draw a sliver at the loop end (C7).
+      assert(lane.pieces.length === 2, `one piece per hold ${JSON.stringify(lane)}`);
+      assert(lane.pieces.every((p) => p[3] < lane.loopEnd), `no stray sliver at the loop end ${JSON.stringify(lane)}`);
       for (const a of lane.pieces) {
         for (const b of lane.pieces) {
           if (a !== b && a[0] === b[0]) assert(a[3] <= b[2] || b[3] <= a[2], `live holds overlap on a row ${JSON.stringify(lane)}`);

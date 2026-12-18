@@ -301,3 +301,62 @@ class FxSpanTests(unittest.TestCase):
             save_ops(path, ops)
             self.assertEqual(load_ops(path), ops)
             self.assertNotIn(b"null", path.read_bytes())
+
+
+class AppendBatchTests(unittest.TestCase):
+    """C3: a batch lands with one write, and a failed write rolls it back."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "edits.jsonl"
+
+    def test_batch_appends_whole_and_adds_a_missing_newline(self):
+        from music_lab.edit_log import append_ops
+
+        self.path.write_bytes(b'{"note":{"channel":0,"duration_tick":96,"note_id":"a","pitch":60,'
+                              b'"start_tick":125,"track":"Keys","velocity":80},"op":"add_note"}')
+        append_ops(self.path, [MOVE, VELOCITY])
+        self.assertEqual(load_ops(self.path), [ADD, MOVE, VELOCITY])
+        append_ops(self.path, [])
+        self.assertEqual(len(load_ops(self.path)), 3)
+        with self.assertRaises(TypeError):
+            append_ops(self.path, [GRID, "not an op"])
+        self.assertEqual(len(load_ops(self.path)), 3)
+
+    def test_a_failed_write_truncates_the_partial_batch(self):
+        from unittest import mock
+
+        from music_lab.edit_log import append_ops
+
+        save_ops(self.path, [ADD])
+        before = self.path.read_bytes()
+        real_open = Path.open
+
+        class Flaky:
+            def __init__(self, handle):
+                self.handle = handle
+                self.calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def write(self, data):
+                self.calls += 1
+                if self.calls > 1:
+                    raise OSError("disk full")
+                return self.handle.write(bytes(data[:7]))
+
+            def __getattr__(self, name):
+                return getattr(self.handle, name)
+
+        def flaky_open(path, *args, **kwargs):
+            return Flaky(real_open(path, *args, **kwargs))
+
+        with mock.patch.object(Path, "open", flaky_open), self.assertRaises(OSError):
+            append_ops(self.path, [MOVE, VELOCITY, GRID])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(load_ops(self.path), [ADD])

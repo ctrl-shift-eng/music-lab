@@ -237,13 +237,35 @@ def append_op(path: str | Path, op: EditOp) -> None:
 
     Call EditSession.apply() first to validate the op against the current state.
     """
-    record = _record(op)
-    with Path(path).open("a+b") as target:
-        if target.tell():
+    append_ops(path, [op])
+
+
+def append_ops(path: str | Path, ops: Iterable[EditOp]) -> None:
+    """Append a batch of records with one write() call, so a batch lands whole.
+
+    The payload is serialized before the file opens: a schema error writes
+    nothing. Call apply_ops_full() first to validate the batch against the state.
+    """
+    payload = b"".join(map(_record, ops))
+    if not payload:
+        return
+    with Path(path).open("a+b", buffering=0) as target:
+        end = target.seek(0, 2)
+        if end:
             target.seek(-1, 2)
             if target.read(1) != b"\n":
-                record = b"\n" + record
-        target.write(record)
+                payload = b"\n" + payload
+        try:
+            view = memoryview(payload)
+            while view:
+                view = view[target.write(view) :]
+        except OSError:
+            # Roll a partial batch back so the log never holds half of one.
+            try:
+                target.truncate(end)
+            except OSError:
+                pass
+            raise
 
 
 def _insert(notes: dict[str, NoteEvent], note: NoteEvent) -> None:

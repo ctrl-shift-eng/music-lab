@@ -125,6 +125,39 @@ def cases() -> list[tuple[str, int, str, list[FxSpan]]]:
             [span("hats", "perc_hat_groove", 0, 960, seed=3), span("chop", "perc_chop", 0, 960)],
         ),
         (
+            # A percussion generator aimed at a melodic track makes no notes,
+            # so a group Mute still silences every percussion note.
+            "track_scope_generator_group_mismatch_and_mute",
+            480,
+            base,
+            [
+                span("hats", "perc_hat_groove", 0, 1920, seed=3, track="Bass"),
+                span("fill", "perc_kick_snare_fill", 0, 1920, seed=4, track="Keys"),
+                span("follow", "perc_follow", 0, 1920, track="Bass"),
+                span("pan", "perc_pan_alternate", 0, 960, track="Keys"),
+                span("mute", "perc_mute", 960, 1920),
+            ],
+        ),
+        (
+            # "stem:<id>" spans target WAV stems only: no MIDI note or control changes.
+            "stem_targets_skip_midi",
+            480,
+            base,
+            [
+                span("chop", "perc_chop", 0, 960, track="stem:drums"),
+                span("hats", "perc_hat_groove", 0, 960, seed=3, track="stem:drums"),
+                span("sweep", "mel_pan_sweep", 0, 960, track="stem:bass"),
+                span("mute", "mel_mute", 960, 1920, track="stem:bass"),
+            ],
+        ),
+        (
+            # A generator on a new track name still creates a percussion track.
+            "track_scope_generator_new_track",
+            480,
+            base,
+            [span("hats", "perc_hat_groove", 0, 960, seed=3, track="Perc 2")],
+        ),
+        (
             "ppq_96",
             96,
             "two_bars_96",

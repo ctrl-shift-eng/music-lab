@@ -127,6 +127,17 @@ proxy. On a plain HTTP remote origin the workbench shows a banner: the
 built-in synthesizer still plays, but WAV stems and Web MIDI stay off.
 The server prints the same note when you start it on a non-loopback host.
 
+### Network access
+
+The local server has no authentication. Run it only on your own machine or
+a trusted private network. It answers only requests whose Host header names
+the bind address, `127.0.0.1`, `localhost` or `::1`, on every bind. Add
+other names with `--allow-host NAME`, which you can repeat. Requests that
+change state also need an `Origin` header that is absent or names an
+allowed host. A reverse proxy must forward the original Host header, or
+rewrite it to an allowed name. Otherwise add the proxy's public name with
+`--allow-host`.
+
 ## License
 
 We publish Music Lab under the [MIT license](LICENSE). Keep your recordings

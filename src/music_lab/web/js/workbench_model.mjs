@@ -68,9 +68,36 @@ export function meterReadout(snapshot) {
   return { state, text, label, percent };
 }
 
+/** The single-track span name for a WAV stem: "stem:<stem_id>". */
+export function stemTarget(stemId) {
+  return `stem:${stemId}`;
+}
+
+function stemName(stems, stemId) {
+  if (!stems) return null;
+  if (stems instanceof Map) return stems.get(stemId) ?? null;
+  const found = (Array.isArray(stems) ? stems : Object.values(stems)).find((stem) => stem?.stem_id === stemId);
+  return found?.name ?? null;
+}
+
+/**
+ * A readable name for a span's track: MIDI tracks as they are, and
+ * "stem:<stem_id>" as "<stem name> (WAV)". stems is the session's stem
+ * list or a Map of stem id to name.
+ */
+export function targetLabel(track, stems = null) {
+  if (typeof track === "string" && track.startsWith("stem:")) {
+    const id = track.slice("stem:".length);
+    return `${stemName(stems, id) ?? id} (WAV)`;
+  }
+  return track;
+}
+
 /**
  * Strips for every MIDI track and WAV stem. kind is "midi" or "wav"; target
- * is the name used for a single-track span (the track or stem name).
+ * is the track name of a single-track span: the MIDI track name, or
+ * "stem:<stem_id>" for a stem, so a stem and a track that share a name
+ * ("Bass") never target each other.
  */
 export function strips(session) {
   const tracks = (session.tracks ?? []).map((track) => ({
@@ -85,7 +112,7 @@ export function strips(session) {
   const stems = (session.stems ?? []).map((stem) => ({
     kind: "wav",
     key: `wav:${stem.stem_id}`,
-    target: stem.name,
+    target: stemTarget(stem.stem_id),
     stemId: stem.stem_id,
     name: stem.name,
     group: stem.group,
@@ -168,11 +195,11 @@ export function effectCode(effect) {
  * Label candidates for a timeline block, longest first: the full label with
  * its scope tag or live prefix, the effect label, the pad code, then #slot.
  */
-export function blockLabels(item, effect) {
+export function blockLabels(item, effect, stems = null) {
   const name = effect ? effect.label : String(item.effect);
   const labels = [];
   if (item.live) labels.push(`${item.recording ? "Rec" : "Live"} · ${name}`);
-  else labels.push(`${name} · ${item.scope === "track" ? item.track : "Grp"}`);
+  else labels.push(`${name} · ${item.scope === "track" ? targetLabel(item.track, stems) : "Grp"}`);
   labels.push(name);
   if (effect) labels.push(effectCode(effect), `#${effect.slot}`);
   return labels;
@@ -229,28 +256,28 @@ export function spanEditOp(span, edit, delta, limit) {
   return { op: "move_fx_span", fx_id: span.fx_id, start_tick: start, end_tick: end };
 }
 
-/** A short scope badge for a span: "Group" or "Track: name". */
-export function scopeBadge(span) {
-  return span.scope === "track" ? `Track: ${span.track}` : "Group";
+/** A short scope badge for a span: "Group", "Track: name" or "Track: name (WAV)". */
+export function scopeBadge(span, stems = null) {
+  return span.scope === "track" ? `Track: ${targetLabel(span.track, stems)}` : "Group";
 }
 
 /** One-line description of a span for lists and screen readers. */
-export function describeSpan(span, effects, ppq, timeSignature) {
+export function describeSpan(span, effects, ppq, timeSignature, stems = null) {
   const effect = effects.get(span.effect);
   const label = effect ? effect.label : span.effect;
   const from = formatPosition(span.start_tick, ppq, timeSignature);
   const to = formatPosition(span.end_tick, ppq, timeSignature);
-  return `${label}, ${GROUP_LABEL[span.group] ?? span.group}, ${scopeBadge(span)}, ${from} to ${to}`;
+  return `${label}, ${GROUP_LABEL[span.group] ?? span.group}, ${scopeBadge(span, stems)}, ${from} to ${to}`;
 }
 
 /** Full detail for the selected-span bar: adds the pad slot and tick range. */
-export function describeSpanDetail(span, effects, ppq, timeSignature) {
+export function describeSpanDetail(span, effects, ppq, timeSignature, stems = null) {
   const effect = effects.get(span.effect);
   const name = effect ? `${effect.label} (${effectCode(effect)}, slot ${effect.slot})` : span.effect;
   const from = formatPosition(span.start_tick, ppq, timeSignature);
   const to = formatPosition(span.end_tick, ppq, timeSignature);
   const group = GROUP_LABEL[span.group] ?? span.group;
-  return `${name}, ${group}, ${scopeBadge(span)}, ${from} to ${to}, ticks ${span.start_tick} to ${span.end_tick}`;
+  return `${name}, ${group}, ${scopeBadge(span, stems)}, ${from} to ${to}, ticks ${span.start_tick} to ${span.end_tick}`;
 }
 
 /** File size for a render link. */

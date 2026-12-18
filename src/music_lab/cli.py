@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import signal
 import sys
 from collections.abc import Sequence
@@ -56,6 +57,31 @@ def _stop(signum: int, frame: object) -> None:
     raise KeyboardInterrupt
 
 
+def _same_file(first: Path, second: Path) -> bool:
+    """True when two paths name one file: the same resolved path or the same inode."""
+    try:
+        if first.resolve() == second.resolve():
+            return True
+    except (OSError, RuntimeError):
+        pass
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False  # One of them does not exist yet.
+
+
+def _guard_output(output: Path, protected: list[tuple[Path | None, str]]) -> None:
+    """Refuse an --output that aliases an input, a log or session metadata.
+
+    Hard links and symbolic links count as the same file. Writers also go
+    through an exclusive temporary file and a rename, so even a missed alias
+    is replaced by name and never truncated in place.
+    """
+    for path, label in protected:
+        if path is not None and _same_file(output, path):
+            raise ValueError(f"output must not replace {label}")
+
+
 def serve_summary(
     url: str, session: LocalSession, host: str, kit_root: Path | None = None
 ) -> list[str]:
@@ -71,6 +97,10 @@ def serve_summary(
             "Note: browsers allow AudioWorklet and Web MIDI only on secure origins. "
             "Serve this host over HTTPS, or open the workbench through localhost."
         )
+        lines.append(
+            "Note: the server has no authentication. Bind other hosts only on a trusted "
+            "private network; add proxy or LAN host names with --allow-host."
+        )
     if kit_root is not None and not kit_available(kit_root):
         lines.append(
             f"Note: no CSE Kit at {kit_root}, so the workbench has no styles. "
@@ -84,7 +114,12 @@ def _serve(args: argparse.Namespace) -> int:
         root = create_demo_session(temporary) if args.demo else args.session
         session = LocalSession(root, demo=args.demo)
         server = make_server(
-            session, args.host, args.port, quiet=args.quiet, kit_root=resolve_kit_root(args.kit_dir)
+            session,
+            args.host,
+            args.port,
+            quiet=args.quiet,
+            kit_root=resolve_kit_root(args.kit_dir),
+            allowed_hosts=args.allow_host,
         )
         for line in serve_summary(server.url, session, args.host, server.kit_root):
             print(line)
@@ -109,18 +144,17 @@ def _bake_wav(args: argparse.Namespace) -> dict[str, object]:
         session = LocalSession(args.session)
         if args.output is None:
             return session.bake_wav(None, args.sample_rate)
-        output = args.output.resolve()
-        if any(output == path.resolve() for path in session.source_paths()):
-            raise ValueError("output must not replace a session source file")
+        _guard_output(
+            args.output, [(path, "a session source file") for path in session.protected_paths()]
+        )
         result, info = session.render(args.sample_rate)
         return {**render_wav(args.output, result), **info, "output": str(args.output)}
     if args.output is None:
         raise ValueError("--output is required without --session")
     if args.input is None and args.log is None:
         raise ValueError("use --session, or --input and or --log")
+    _guard_output(args.output, [(args.input, "the input MIDI file"), (args.log, "the edit log")])
     source = read_midi(args.input) if args.input else None
-    if source and args.output.resolve() == args.input.resolve():
-        raise ValueError("output must not replace the input MIDI file")
     ops = load_ops(args.log) if args.log else []
     base = list(source.notes) if source else []
     notes, spans = apply_ops_full(base, ops)
@@ -147,10 +181,9 @@ def _bake_wav(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _bake(args: argparse.Namespace) -> dict[str, object]:
+    _guard_output(args.output, [(args.input, "the input MIDI file"), (args.log, "the edit log")])
     ops = load_ops(args.log)
     source = read_midi(args.input) if args.input else None
-    if source and args.output.resolve() == args.input.resolve():
-        raise ValueError("output must not replace the input MIDI file")
     if source and args.ppq is not None and args.ppq != source.ppq:
         raise ValueError(f"--ppq {args.ppq} differs from the input resolution {source.ppq}")
     ppq = source.ppq if source else (480 if args.ppq is None else args.ppq)
@@ -211,6 +244,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--host", default=DEFAULT_HOST, help=f"bind address ({DEFAULT_HOST})")
     serve.add_argument("--port", type=_port, default=DEFAULT_PORT, help=f"port ({DEFAULT_PORT}, 0 picks one)")
     serve.add_argument("--quiet", action="store_true", help="hide request logs")
+    serve.add_argument(
+        "--allow-host", action="append", default=[], metavar="HOST",
+        help="also accept this Host header name, for example a reverse proxy name (repeatable)",
+    )
     serve.add_argument(
         "--kit-dir", type=Path,
         help=f"CSE Kit directory (default: ${KIT_DIR_ENV}, else the checkout's vendor/cse-kit)",

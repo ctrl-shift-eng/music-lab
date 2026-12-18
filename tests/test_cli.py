@@ -264,3 +264,106 @@ class ServeAndBakeWavTests(unittest.TestCase):
         ):
             with self.subTest(extra=extra):
                 self.cli("bake-wav", *extra, expected=1)
+
+
+class OutputGuardAndAllowHostTests(ServeAndBakeWavTests):
+    """C2: --output never replaces inputs, logs or session metadata. C14: --allow-host."""
+
+    def write_inputs(self):
+        from music_lab.edit_log import NoteEvent
+        from music_lab.midi_io import MidiDocument, write_midi
+
+        source = self.root / "source.mid"
+        write_midi(source, MidiDocument(ppq=480, notes=(NoteEvent("a", 60, 0, 480, 90, 0, "Keys"),)))
+        log = self.root / "edits.jsonl"
+        span = {"fx_id": "s", "effect": "mel_stutter", "group": "melodic", "scope": "group",
+                "start_tick": 0, "end_tick": 480, "seed": 1}
+        log.write_text(json.dumps({"op": "add_fx_span", "fx_span": span}) + "\n", encoding="utf-8")
+        return source, log
+
+    def test_output_never_aliases_the_input_or_the_log(self):
+        import os
+
+        source, log = self.write_inputs()
+        before = {path: path.read_bytes() for path in (source, log)}
+        source_link = self.root / "alias.mid"
+        os.link(source, source_link)
+        log_link = self.root / "alias.jsonl"
+        os.link(log, log_link)
+        symlink = self.root / "symlink.mid"
+        os.symlink(source, symlink)
+        # bake-wav insists on a .wav name, so its aliases are .wav hard links.
+        source_wav = self.root / "source-alias.wav"
+        os.link(source, source_wav)
+        log_wav = self.root / "log-alias.wav"
+        os.link(log, log_wav)
+        for command, extra in (
+            ("bake-midi", ["--log", log, "--input", source, "--output", log]),
+            ("bake-midi", ["--log", log, "--input", source, "--output", source_link]),
+            ("bake-midi", ["--log", log, "--input", source, "--output", symlink]),
+            ("bake-midi", ["--log", log, "--output", log_link]),
+            ("bake-wav", ["--log", log, "--input", source, "--output", log_wav, "--sample-rate", "8000"]),
+            ("bake-wav", ["--log", log, "--output", log_wav, "--sample-rate", "8000"]),
+            ("bake-wav", ["--input", source, "--output", source_wav, "--sample-rate", "8000"]),
+        ):
+            with self.subTest(command=command, output=extra[extra.index("--output") + 1].name):
+                result = self.cli(command, *extra, expected=1)
+                self.assertIn("output must not replace", result.stderr)
+        self.assertEqual({path: path.read_bytes() for path in (source, log)}, before)
+        # A fresh output still works and leaves no temporary file behind.
+        out = self.root / "out.mid"
+        self.cli("bake-midi", "--log", log, "--input", source, "--output", out)
+        self.assertTrue(out.read_bytes().startswith(b"MThd"))
+        self.assertFalse([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")])
+
+    def test_session_output_never_replaces_session_metadata(self):
+        import os
+
+        from music_lab.session import LocalSession, create_demo_session
+
+        create_demo_session(self.root)
+        session = LocalSession(self.root)
+        session.apply_ops([{"op": "add_fx_span", "fx_span": {
+            "fx_id": "s", "effect": "perc_chop", "group": "percussion", "scope": "group",
+            "start_tick": 0, "end_tick": 480, "seed": 1}}])
+        session.set_groups({"Keys": "melodic"})
+        edits, groups = self.root / "edits.jsonl", self.root / "track_groups.json"
+        before = {path: path.read_bytes() for path in (edits, groups)}
+        elsewhere = self.root.parent / f"{self.root.name}-elsewhere"
+        elsewhere.mkdir()
+        self.addCleanup(__import__("shutil").rmtree, elsewhere, True)
+        os.link(edits, elsewhere / "edits.wav")
+        os.link(groups, elsewhere / "groups.wav")
+        os.link(self.root / "demo-groove.mid", elsewhere / "demo.wav")
+        for target in (elsewhere / "edits.wav", elsewhere / "groups.wav", elsewhere / "demo.wav"):
+            with self.subTest(target=target.name):
+                result = self.cli("bake-wav", "--session", self.root, "--output", target, "--sample-rate", "8000", expected=1)
+                self.assertIn("must not replace a session source file", result.stderr)
+        self.assertEqual({path: path.read_bytes() for path in (edits, groups)}, before)
+
+    def test_allow_host(self):
+        import urllib.request
+
+        self.assertIn("--allow-host", self.cli("serve", "--help").stdout)
+        result = self.cli("serve", "--demo", "--port", "0", "--allow-host", "0.0.0.0", expected=1)
+        self.assertIn("invalid allowed host", result.stderr)
+        process, lines = self.serve("--demo", "--allow-host", "music.example")
+        url = lines[0].split("serving ", 1)[1].strip()
+        request = urllib.request.Request(url + "api/health", headers={"Host": "music.example"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+        request = urllib.request.Request(url + "api/health", headers={"Host": "other.example"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 403)
+        caught.exception.close()
+        process.terminate()
+
+    def test_serve_summary_warns_about_authentication(self):
+        from music_lab.cli import serve_summary
+        from music_lab.session import LocalSession, create_demo_session
+
+        create_demo_session(self.root)
+        session = LocalSession(self.root)
+        self.assertTrue(any("no authentication" in line for line in serve_summary("http://x/", session, "0.0.0.0")))
+        self.assertFalse(any("no authentication" in line for line in serve_summary("http://x/", session, "127.0.0.1")))

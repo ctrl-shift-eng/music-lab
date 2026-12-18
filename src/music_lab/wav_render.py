@@ -21,9 +21,17 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .atomic_io import replace_bytes
 from .edit_log import FxSpan, NoteEvent, span_order_key
 from .fx_spec import EFFECTS
-from .punch_fx import BakedPerformance, ControlEvent, default_track_group, mulberry32
+from .punch_fx import (
+    STEM_TARGET_PREFIX,
+    BakedPerformance,
+    ControlEvent,
+    default_track_group,
+    is_stem_target,
+    mulberry32,
+)
 
 DEFAULT_SAMPLE_RATE = 44100
 MIN_SAMPLE_RATE = 8000
@@ -32,6 +40,7 @@ PITCH_BEND_RANGE = 2  # Semitones at full bend, the General MIDI default.
 LIMIT_KNEE = 0.92
 PERCUSSION_CHANNEL = 9
 MIDI_BUS_GAIN = 0.5  # Headroom for dense MIDI before stems and the limiter.
+MUTE_FADE_SEC = 0.004  # The fade that chokes a sound at a Mute start.
 
 _PCM = 1
 _FLOAT = 3
@@ -77,7 +86,7 @@ def _parse(source, *, load: bool) -> tuple[WavInfo, bytes]:
                 raise ValueError("invalid WAV fmt chunk")
             code, channels, rate, _, align, bits = struct.unpack("<HHIIHH", body[:16])
             if code == _EXTENSIBLE:
-                if size < 40:
+                if size < 40 or len(body) < 40:
                     raise ValueError("invalid extensible WAV fmt chunk")
                 code = struct.unpack("<H", body[24:26])[0]
             fmt = (code, channels, rate, align, bits)
@@ -123,7 +132,8 @@ def _decode(info: WavInfo, data: bytes) -> list[float]:
         values.frombytes(data)
         if _BIG_ENDIAN:
             values.byteswap()
-        return [v if v == v else 0.0 for v in values]  # NaN becomes silence.
+        # NaN and +-Infinity become silence, so the mix never turns to NaN.
+        return [v if math.isfinite(v) else 0.0 for v in values]
     if bits == 8:
         return [(b - 128) / 128 for b in data]
     if bits == 24:
@@ -145,7 +155,8 @@ def _resample(samples: list[float], ratio: float) -> list[float]:
     count = len(samples)
     if count == 0:
         return []
-    size = max(1, round(count / ratio))
+    # Half-up rounding, the same as the browser's Math.floor(x + 0.5).
+    size = max(1, int(math.floor(count / ratio + 0.5)))
     last = count - 1
     out = []
     for i in range(size):
@@ -234,7 +245,7 @@ def write_wav_stereo_i16(
     sample_rate: int = DEFAULT_SAMPLE_RATE,
 ) -> None:
     """Write soft-limited 16-bit stereo PCM. Loud mixes bend, never wrap."""
-    Path(path).write_bytes(encode_wav_stereo_i16(left, right, sample_rate))
+    replace_bytes(path, encode_wav_stereo_i16(left, right, sample_rate))
 
 
 # Timing.
@@ -425,7 +436,7 @@ class _DrumKit:
 def _targets(span: FxSpan, track: str, group: str) -> bool:
     if span.group != group:
         return False
-    return span.scope == "group" or span.track == track
+    return span.scope == "group" or (span.track == track and not is_stem_target(span.track))
 
 
 def _adsr(n: int, off: int, rate: int) -> float:
@@ -482,6 +493,24 @@ class _Synth:
         end = self.timing.sample(note.start_tick + note.duration_tick)
         return max(1, end - start) + int(0.08 * rate) + 1
 
+    def mute_cut(self, note: NoteEvent, group: str) -> int | None:
+        """Samples from the note start to the first later Mute that targets it, or None.
+
+        Mute wins on audio: a drum tail or a melodic release never rings
+        into a Mute span that starts after the note.
+        """
+        cut = None
+        start = self.timing.sample(note.start_tick)
+        for span in self.spans:
+            if (
+                _targets(span, note.track, group)
+                and EFFECTS[span.effect]["stem_dsp_mode"] == "gain_ramp_silence"
+                and note.start_tick < span.start_tick
+            ):
+                here = self.timing.sample(span.start_tick) - start
+                cut = here if cut is None else min(cut, here)
+        return cut
+
     def render(self, notes: Iterable[NoteEvent], left: list[float], right: list[float]) -> None:
         for note in notes:
             if self.is_drum(note):
@@ -523,6 +552,21 @@ class _Synth:
         start = timing.sample(note.start_tick)
         off = max(1, timing.sample(note.start_tick + note.duration_tick) - start)
         stop = min(len(left), start + self.tail(note))
+        # A later Mute cuts the release with a linear fade that reaches zero
+        # at the Mute start, like the drum choke.
+        cut = self.mute_cut(note, self.group(note))
+        fade = max(1, int(MUTE_FADE_SEC * rate))
+        if cut is not None:
+            if cut <= 0:
+                return
+            stop = min(stop, start + cut)
+
+        def envelope(n: int) -> float:
+            value = _adsr(n, off, rate)
+            if cut is not None and n > cut - fade:
+                value *= max(0.0, (cut - n) / fade)
+            return value
+
         base = 440 * 2 ** ((note.pitch - 69) / 12) * _TABLE_SIZE / rate
         level = MIDI_BUS_GAIN * 0.22 * note.velocity / 127
         table, mask = _TABLE, _TABLE_MASK
@@ -533,8 +577,8 @@ class _Synth:
             tick = timing.tick(b0)
             bend = self.curves.value(note.track, "bend", tick)
             inc = base * 2 ** (bend / 8192 * PITCH_BEND_RANGE / 12)
-            e0 = _adsr(b0 - start, off, rate) * level
-            de = (_adsr(b1 - start, off, rate) * level - e0) / count
+            e0 = envelope(b0 - start) * level
+            de = (envelope(b1 - start) * level - e0) / count
             segment = [table[int(phase + k * inc) & mask] * (e0 + k * de) for k in range(count)]
             phase = (phase + count * inc) % _TABLE_SIZE
             gl, gr = self.curves.gains(note.track, tick)
@@ -572,10 +616,21 @@ class StemAudio:
     left: Sequence[float]
     right: Sequence[float]
 
-    def targeted_by(self, span: FxSpan) -> bool:
+    def targeted_by(self, span: FxSpan, midi_tracks: Iterable[str] = ()) -> bool:
+        """Group spans of the stem's group, or a single-track span naming it.
+
+        The workbench names a stem "stem:<stem_id>". A bare stem id or file
+        stem from older logs still matches, unless it is also the name of a
+        MIDI track in midi_tracks: then it means that track only, so MIDI
+        "Bass" and the WAV stem "Bass" never hit each other.
+        """
         if span.group != self.group:
             return False
-        return span.scope == "group" or span.track in (self.stem_id, self.name)
+        if span.scope == "group":
+            return True
+        if is_stem_target(span.track):
+            return span.track == STEM_TARGET_PREFIX + self.stem_id
+        return span.track in (self.stem_id, self.name) and span.track not in set(midi_tracks)
 
 
 class _Window:
@@ -771,9 +826,11 @@ def _blend(old: Sequence[float], new: list[float], fade: int) -> list[float]:
 
 
 def apply_stem_fx(
-    stem: StemAudio, spans: Iterable[FxSpan], timing: Timing
+    stem: StemAudio, spans: Iterable[FxSpan], timing: Timing, midi_tracks: Iterable[str] = ()
 ) -> tuple[list[float], list[float]]:
     """Process one stem through the FX spans that target it.
+
+    midi_tracks are the session's MIDI track names; see StemAudio.targeted_by.
 
     Spans run by stage (time, pitch, gate, pan, mute), then in span order.
     Mute runs last with 5 ms ramps, so it wins over every other stem effect.
@@ -781,11 +838,12 @@ def apply_stem_fx(
     """
     left, right = list(stem.left), list(stem.right)
     size = len(left)
+    midi = frozenset(midi_tracks)
     active = sorted(
         (
             span
             for span in spans
-            if stem.targeted_by(span) and EFFECTS[span.effect]["stem_dsp_mode"] in _STEM_STAGES
+            if stem.targeted_by(span, midi) and EFFECTS[span.effect]["stem_dsp_mode"] in _STEM_STAGES
         ),
         key=lambda s: (_STEM_STAGES[EFFECTS[s.effect]["stem_dsp_mode"]], span_order_key(s)),
     )
@@ -864,17 +922,20 @@ def render_mix(
         length = max(length, len(stem.left))
     left, right = [0.0] * length, [0.0] * length
     synth.render(performance.notes, left, right)
+    midi_tracks = frozenset(
+        [*(track_groups or {}), *(n.track for n in performance.notes), *(c.track for c in performance.controls)]
+    )
     for stem in stems:
-        stem_left, stem_right = apply_stem_fx(stem, spans, timing)
+        stem_left, stem_right = apply_stem_fx(stem, spans, timing, midi_tracks)
         _mix(left, 0, stem_left, 1.0)
         _mix(right, 0, stem_right, 1.0)
     return RenderResult(left, right, sample_rate)
 
 
 def render_wav(path: str | Path, result: RenderResult) -> dict[str, object]:
-    """Write a render and return its summary, including the file's SHA-256."""
+    """Write a render atomically and return its summary, including the SHA-256."""
     data = encode_wav_stereo_i16(result.left, result.right, result.sample_rate)
-    Path(path).write_bytes(data)
+    replace_bytes(path, data)
     return {
         "duration_sec": round(result.duration_sec, 6),
         "sample_rate": result.sample_rate,

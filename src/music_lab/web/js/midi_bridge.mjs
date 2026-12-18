@@ -6,7 +6,13 @@
 //
 // MIDI Out: the live performance (notes, CC10 pan, CC11 expression, pitch
 // bend) goes to one selected output port with timestamps, plus an
-// All Notes Off panic.
+// All Notes Off panic. The bridge remembers every note it queued with its
+// on and off times, so a panic, a stop or a live Mute can silence notes
+// that are sounding or still queued, and clearQueued() can drop queued
+// output (where the port supports clear()) without leaving notes hanging.
+//
+// MIDI In tracks held pads per input port, so unplugging one controller
+// releases its pads unless another controller still holds them.
 //
 // navigator.requestMIDIAccess is injectable so Node tests can run the bridge
 // against fake ports. Without Web MIDI, or when permission is denied, the
@@ -17,6 +23,9 @@ const NOTE_ON = 0x90;
 const CONTROL_CHANGE = 0xb0;
 const PITCH_BEND = 0xe0;
 const ALL_NOTES_OFF = 123;
+const PAN = 10;
+const EXPRESSION = 11;
+const DEFAULT_INPUT = "default";
 
 function channelByte(status, channel) {
   if (!Number.isInteger(channel) || channel < 0 || channel > 15) throw new Error("invalid MIDI channel");
@@ -99,7 +108,14 @@ export class WebMidiBridge {
    * options: { spec, requestMIDIAccess, onPadPress, onPadRelease, onPortsChange }.
    * requestMIDIAccess defaults to navigator.requestMIDIAccess when present.
    */
-  constructor({ spec, requestMIDIAccess, onPadPress = () => {}, onPadRelease = () => {}, onPortsChange = () => {} } = {}) {
+  constructor({
+    spec,
+    requestMIDIAccess,
+    onPadPress = () => {},
+    onPadRelease = () => {},
+    onPortsChange = () => {},
+    now = () => globalThis.performance?.now?.() ?? Date.now(),
+  } = {}) {
     if (!spec) throw new Error("WebMidiBridge needs the Punch-in FX spec");
     this.noteMap = padNoteMap(spec);
     this.channelIndex = spec.midi_input.channel_index;
@@ -112,10 +128,19 @@ export class WebMidiBridge {
     this.access = null;
     this.status = this.requestAccess ? "idle" : "unsupported";
     this.reason = this.requestAccess ? null : "Web MIDI is not available in this browser.";
+    this.now = now;
     this.outputId = null;
-    this.sounding = new Map();
-    this.held = new Set();
+    this.sounding = []; // { channel, pitch, onTime, offTime } in performance.now() ms.
+    this.inputHolds = new Map(); // input id -> Set of effect ids held from that input.
+    this.inputPorts = new Map(); // input id -> port with our listener attached.
     this.listening = new Set();
+  }
+
+  /** Effect ids held from any MIDI input. */
+  get held() {
+    const all = new Set();
+    for (const holds of this.inputHolds.values()) for (const effectId of holds) all.add(effectId);
+    return all;
   }
 
   /** Ask for MIDI access. Resolves to { ok, status, reason } and never throws. */
@@ -147,31 +172,54 @@ export class WebMidiBridge {
     return portsOf(this.access?.outputs).map(portInfo);
   }
 
-  /** Re-attach input listeners and report ports after a hot-plug change. */
+  /**
+   * Re-attach input listeners and report ports after a hot-plug change. An
+   * input that went away loses its listener and releases the pads it held,
+   * unless another input still holds them.
+   */
   refresh() {
+    const live = new Set();
     for (const input of portsOf(this.access?.inputs)) {
-      if (input.state === "disconnected") {
-        this.listening.delete(input.id);
-        continue;
-      }
-      input.onmidimessage = (event) => this.handleMessage(event.data);
+      if (input.state === "disconnected") continue;
+      live.add(input.id);
+      input.onmidimessage = (event) => this.handleMessage(event.data, input.id);
+      this.inputPorts.set(input.id, input);
       this.listening.add(input.id);
+    }
+    for (const [id, port] of [...this.inputPorts]) {
+      if (live.has(id)) continue;
+      port.onmidimessage = null;
+      this.inputPorts.delete(id);
+      this.listening.delete(id);
+      this.releaseInput(id);
     }
     if (this.outputId && !this.output()) this.outputId = null;
     this.onPortsChange({ inputs: this.inputs(), outputs: this.outputs(), outputId: this.outputId });
   }
 
-  /** Feed one incoming message; returns the pad event or null. */
-  handleMessage(data) {
+  /** Release the pads one input held that no other input holds. */
+  releaseInput(inputId) {
+    const holds = this.inputHolds.get(inputId);
+    this.inputHolds.delete(inputId);
+    if (!holds) return;
+    const still = this.held;
+    for (const effectId of holds) if (!still.has(effectId)) this.onPadRelease(effectId);
+  }
+
+  /** Feed one incoming message from inputId; returns the pad event or null. */
+  handleMessage(data, inputId = DEFAULT_INPUT) {
     const event = parsePadMessage(data, this.noteMap, this.channelIndex);
     if (!event) return null;
     if (event.kind === "press") {
-      this.held.add(event.effectId);
+      if (!this.inputHolds.has(inputId)) this.inputHolds.set(inputId, new Set());
+      this.inputHolds.get(inputId).add(event.effectId);
       this.onPadPress(event.effectId, event.velocity);
     } else {
-      if (!this.held.has(event.effectId)) return null;
-      this.held.delete(event.effectId);
-      this.onPadRelease(event.effectId);
+      const holds = this.inputHolds.get(inputId);
+      if (!holds?.has(event.effectId)) return null;
+      holds.delete(event.effectId);
+      if (!holds.size) this.inputHolds.delete(inputId);
+      if (!this.held.has(event.effectId)) this.onPadRelease(event.effectId);
     }
     return event;
   }
@@ -204,18 +252,43 @@ export class WebMidiBridge {
     return true;
   }
 
+  /** Forget notes whose Note Off time has passed. */
+  prune(at = this.now()) {
+    this.sounding = this.sounding.filter((entry) => entry.offTime > at);
+  }
+
   sendNoteOn(channel, pitch, velocity, timestamp) {
-    const key = channel * 128 + pitch;
-    this.sounding.set(key, (this.sounding.get(key) ?? 0) + 1);
-    return this.send(encodeNoteOn(channel, pitch, velocity), timestamp);
+    const bytes = encodeNoteOn(channel, pitch, velocity);
+    this.prune();
+    this.sounding.push({ channel, pitch, onTime: timestamp ?? this.now(), offTime: Infinity });
+    return this.send(bytes, timestamp);
   }
 
   sendNoteOff(channel, pitch, timestamp) {
-    const key = channel * 128 + pitch;
-    const count = (this.sounding.get(key) ?? 0) - 1;
-    if (count > 0) this.sounding.set(key, count);
-    else this.sounding.delete(key);
-    return this.send(encodeNoteOff(channel, pitch), timestamp);
+    const bytes = encodeNoteOff(channel, pitch);
+    const entry = this.sounding.find((e) => e.channel === channel && e.pitch === pitch && e.offTime === Infinity);
+    if (entry) entry.offTime = timestamp ?? this.now();
+    return this.send(bytes, timestamp);
+  }
+
+  /**
+   * Drop every message queued on the output (MIDIOutput.clear()), so live
+   * changes can be rescheduled. Notes already sounding at timestamp get
+   * their Note Off queued again; notes that had not started are forgotten.
+   * Returns false, and changes nothing, when the port cannot clear.
+   */
+  clearQueued(timestamp = this.now()) {
+    const port = this.output();
+    if (!port || typeof port.clear !== "function") return false;
+    port.clear();
+    const kept = [];
+    for (const entry of this.sounding) {
+      if (entry.onTime > timestamp || entry.offTime <= timestamp) continue;
+      kept.push(entry);
+      if (Number.isFinite(entry.offTime)) port.send(encodeNoteOff(entry.channel, entry.pitch), entry.offTime);
+    }
+    this.sounding = kept;
+    return true;
   }
 
   sendControlChange(channel, controller, value, timestamp) {
@@ -226,23 +299,47 @@ export class WebMidiBridge {
     return this.send(encodePitchBend(channel, value), timestamp);
   }
 
-  /** Note Off for every sounding note, then CC 123 on the given channels (all 16 by default). */
+  /**
+   * Silence the given channels (all 16 by default) at timestamp: Note Off
+   * for every note sounding or queued on them, then CC 123 All Notes Off,
+   * pitch bend centre, CC10 pan centre and CC11 full expression. All
+   * channels also clear the port's queue first, so queued Note Ons never
+   * fire after a stop or panic; for some channels clearQueued() keeps the
+   * other channels' Note Offs.
+   */
   allNotesOff(channels = null, timestamp) {
     const list = channels ?? Array.from({ length: 16 }, (_, i) => i);
-    for (const key of [...this.sounding.keys()]) {
-      const channel = Math.floor(key / 128);
-      if (!list.includes(channel)) continue;
-      this.send(encodeNoteOff(channel, key % 128), timestamp);
-      this.sounding.delete(key);
+    this.prune(timestamp ?? this.now());
+    const port = this.output();
+    if (port && typeof port.clear === "function") {
+      if (channels === null) {
+        port.clear();
+      } else {
+        const others = this.sounding.filter((entry) => !list.includes(entry.channel));
+        const mine = this.sounding.filter((entry) => list.includes(entry.channel));
+        this.sounding = others;
+        this.clearQueued(timestamp ?? this.now());
+        this.sounding.push(...mine);
+      }
     }
-    for (const channel of list) this.send(encodeAllNotesOff(channel), timestamp);
+    const kept = [];
+    for (const entry of this.sounding) {
+      if (list.includes(entry.channel)) this.send(encodeNoteOff(entry.channel, entry.pitch), timestamp);
+      else kept.push(entry);
+    }
+    this.sounding = kept;
+    for (const channel of list) {
+      this.send(encodeAllNotesOff(channel), timestamp);
+      this.send(encodePitchBend(channel, 0), timestamp);
+      this.send(encodeControlChange(channel, PAN, 64), timestamp);
+      this.send(encodeControlChange(channel, EXPRESSION, 127), timestamp);
+    }
   }
 
-  /** Release every pad held from MIDI input, for example when a port goes away. */
+  /** Release every pad held from MIDI input. */
   releaseAll() {
-    for (const effectId of [...this.held]) {
-      this.held.delete(effectId);
-      this.onPadRelease(effectId);
-    }
+    const held = this.held;
+    this.inputHolds.clear();
+    for (const effectId of held) this.onPadRelease(effectId);
   }
 }

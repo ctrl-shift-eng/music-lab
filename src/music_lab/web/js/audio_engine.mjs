@@ -18,7 +18,7 @@
 
 import { canonicalJson, createPunchFxEngine, mergeLiveSpans, splitLoopHold } from "./punch_fx_engine.mjs";
 import { Timing, decodeWavStereo } from "./stem_dsp_kernel.mjs";
-import { SynthVoices, drumCutSamples } from "./synth_voices.mjs";
+import { CONTROL_DEFAULTS, SynthVoices, drumCutSamples, muteCutSamples } from "./synth_voices.mjs";
 import { WebMidiBridge } from "./midi_bridge.mjs";
 
 export const PROCESSOR_NAME = "music-lab-punch-fx-processor";
@@ -26,6 +26,41 @@ export const DEFAULT_LOOKAHEAD_SEC = 0.1;
 export const DEFAULT_TICK_MS = 25;
 export const START_DELAY_SEC = 0.06;
 const CACHE_LIMIT = 16;
+const CONTROL_KEYS = Object.freeze(["volume", "expression", "pan", "bend"]);
+const CC_KEYS = Object.freeze({ 7: "volume", 10: "pan", 11: "expression" });
+const KEY_CC = Object.freeze({ volume: 7, pan: 10, expression: 11 });
+
+function controlKey(control) {
+  return control.kind === "pitch_bend" ? "bend" : CC_KEYS[control.controller] ?? null;
+}
+
+/**
+ * Merge source controls with a performance's FX controls in the order the
+ * offline renderer and MIDI writer use: by tick, source controls first on
+ * a tie, so FX controls win (wav_render._Curves, midi_io._track_events).
+ */
+export function mergeControls(sourceControls, fxControls) {
+  const merged = [...sourceControls.map((c, i) => [c, 0, i]), ...fxControls.map((c, i) => [c, 1, i])];
+  merged.sort((a, b) => a[0].tick - b[0].tick || a[1] - b[1] || a[2] - b[2]);
+  return merged.map(([control]) => control);
+}
+
+/**
+ * The control state per track after the controls at or before tick
+ * (inclusive) or strictly before it: Map track -> { channel, volume?, pan?,
+ * expression?, bend? }. Keys no control set are absent.
+ */
+export function controlStateAt(controls, tick, { inclusive = true } = {}) {
+  const state = new Map();
+  for (const control of controls) {
+    if (inclusive ? control.tick > tick : control.tick >= tick) break;
+    const key = controlKey(control);
+    if (!key) continue;
+    if (!state.has(control.track)) state.set(control.track, { channel: control.channel });
+    state.get(control.track)[key] = control.value;
+  }
+  return state;
+}
 
 // Capabilities.
 
@@ -198,6 +233,9 @@ export class MusicLabAudioEngine {
     this.playing = false;
     this.holds = new Map();
     this.released = [];
+    this.optimistic = new Map();
+    this.saveError = null;
+    this.sourceControls = [];
     this.holdCount = 0;
     this.cache = new Map();
     this.postedLaps = new Map();
@@ -210,7 +248,10 @@ export class MusicLabAudioEngine {
 
   // Events.
 
-  /** Subscribe to "loaded", "state", "pads", "playhead", "meter", "span-recorded", "persisted" or "error". */
+  /**
+   * Subscribe to "loaded", "reloaded", "state", "pads", "playhead", "meter",
+   * "span-recorded", "persisted", "persist-failed" or "error".
+   */
   on(type, listener) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type).add(listener);
@@ -281,7 +322,9 @@ export class MusicLabAudioEngine {
     this.ppq = session.ppq;
     this.tempoUs = session.tempo_us;
     this.notes = session.notes ?? [];
+    this.sourceControls = session.controls ?? [];
     this.persistedSpans = session.fx_spans ?? [];
+    this.optimistic.clear();
     this.trackGroups = { ...(session.track_groups ?? {}) };
     this.stemGroups = { ...(session.stem_groups ?? {}) };
     this.stateDigest = session.state_digest ?? null;
@@ -297,6 +340,14 @@ export class MusicLabAudioEngine {
     this.postConfig();
     this.emit("loaded", { session });
     this.emitState();
+  }
+
+  /** MIDI track names: a bare legacy span track that names one is never a stem. */
+  midiTrackNames() {
+    const names = new Set((this.session?.tracks ?? []).map((track) => track.name));
+    for (const note of this.notes ?? []) names.add(note.track);
+    for (const control of this.sourceControls ?? []) names.add(control.track);
+    return [...names].sort();
   }
 
   groupOf(track, channel = 0) {
@@ -362,7 +413,13 @@ export class MusicLabAudioEngine {
 
   postConfig() {
     if (!this.worklet || !this.spec) return;
-    this.worklet.port.postMessage({ type: "config", effects: this.spec.effects, ppq: this.ppq, tempo_us: this.tempoUs });
+    this.worklet.port.postMessage({
+      type: "config",
+      effects: this.spec.effects,
+      ppq: this.ppq,
+      tempo_us: this.tempoUs,
+      midi_tracks: this.midiTrackNames(),
+    });
     this.worklet.port.postMessage({ type: "spans", lap: null, spans: this.persistedSpans });
   }
 
@@ -416,14 +473,20 @@ export class MusicLabAudioEngine {
   setInternalAudio(enabled) {
     this.internalAudio = Boolean(enabled);
     if (!this.internalAudio) this.synth?.allNotesOff();
-    else if (this.playing) this.synthCursor = this.clock.unwrappedAt(this.now());
+    else if (this.playing && this.synth) {
+      this.synthCursor = this.currentTick();
+      this.applyControlState(this.synthCursor, this.now(), "synth");
+    }
     this.emitState();
   }
 
   setMidiOut(enabled) {
     this.midiOut = Boolean(enabled);
     if (!this.midiOut) this.midi?.allNotesOff();
-    else if (this.playing) this.midiCursor = this.clock.unwrappedAt(this.now());
+    else if (this.playing && this.midi) {
+      this.midiCursor = this.currentTick();
+      this.applyControlState(this.midiCursor, this.now(), "midi");
+    }
     this.emitState();
   }
 
@@ -454,6 +517,14 @@ export class MusicLabAudioEngine {
     return this.performanceNow() + (time - this.now()) * 1000;
   }
 
+  /**
+   * The unwrapped tick at time, never before the start tick: during the
+   * START_DELAY_SEC pre-roll the transport waits at its start tick.
+   */
+  currentTick(time = this.now()) {
+    return Math.max(this.clock.startTick, this.clock.unwrappedAt(time));
+  }
+
   setLoop(start, end) {
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
       throw new Error("loop needs integer ticks with end after start");
@@ -468,7 +539,7 @@ export class MusicLabAudioEngine {
   }
 
   positionAt(time) {
-    return loopPosition(this.clock.unwrappedAt(time), this.loop.start, this.loop.end);
+    return loopPosition(this.currentTick(time), this.loop.start, this.loop.end);
   }
 
   play({ fromTick } = {}) {
@@ -493,6 +564,10 @@ export class MusicLabAudioEngine {
       loop_end_tick: this.loop.end,
     });
     this.timer = this.timers.setInterval(() => this.pump(), this.tickMs);
+    // Chase the controls in force at the start tick, so a source CC or an
+    // FX value set before it plays from the first note.
+    if (this.internalAudio && this.synth) this.applyControlState(startTick, startTime, "synth");
+    if (this.midiOut && this.midi) this.applyControlState(startTick, startTime, "midi");
     this.pump();
     this.emitState();
   }
@@ -500,7 +575,7 @@ export class MusicLabAudioEngine {
   stop() {
     if (!this.playing) return;
     const now = this.now();
-    const tick = this.clock.unwrappedAt(now);
+    const tick = this.currentTick(now);
     for (const hold of this.holds.values()) {
       if (this.recordArmed && hold.pressTick !== null) this.recordHold(hold, tick);
       hold.pressTick = null;
@@ -578,7 +653,7 @@ export class MusicLabAudioEngine {
       scope,
       track,
       seed: (options.seed ?? this.seedFactory()) >>> 0,
-      pressTick: this.playing ? this.clock.unwrappedAt(this.now()) : null,
+      pressTick: this.playing ? this.currentTick() : null,
       releaseTick: null,
     };
     this.holds.set(effectId, hold);
@@ -597,9 +672,11 @@ export class MusicLabAudioEngine {
     if (!hold) return false;
     this.holds.delete(effectId);
     if (this.playing && hold.pressTick !== null) {
-      hold.releaseTick = this.clock.unwrappedAt(this.now());
-      this.released.push(hold);
-      if (this.recordArmed) this.recordHold(hold, hold.releaseTick);
+      hold.releaseTick = this.currentTick();
+      // A recorded hold lives on as a persisted span; keeping it live too
+      // would play it twice in this lap.
+      const recorded = this.recordArmed ? this.recordHold(hold, hold.releaseTick) : null;
+      if (!recorded) this.released.push(hold);
     }
     this.padsChanged(hold, "release");
     return true;
@@ -618,17 +695,117 @@ export class MusicLabAudioEngine {
     this.refreshLive();
   }
 
-  /** Re-evaluate upcoming events and stem spans after a live change. */
+  /**
+   * Re-evaluate upcoming events and stem spans after a live change. Future
+   * synth voices and automation are dropped and rescheduled, the control
+   * state in force now is applied (so a released ramp, pan or swell lets go
+   * at once), and sounding voices whose note the change removed or
+   * shortened are choked. MIDI Out does the same when the port can clear
+   * its queue.
+   */
   refreshLive() {
     if (!this.playing) return;
     const now = this.now();
-    const tick = this.clock.unwrappedAt(now);
+    const tick = this.currentTick(now);
     if (this.synth && this.internalAudio) {
       this.synth.cancelAfter(now);
-      this.synthCursor = Math.min(this.synthCursor, Math.max(tick, this.clock.startTick));
+      this.synthCursor = Math.min(this.synthCursor, tick);
+      this.applyControlState(tick, now, "synth");
+      this.reconcileVoices(now);
+    }
+    if (this.midiOut && this.midi && this.midi.clearQueued?.(this.midiTimestamp(now))) {
+      this.midiCursor = Math.min(this.midiCursor, tick);
+      this.applyControlState(tick, now, "midi");
     }
     this.postedLaps.clear();
     this.pump();
+  }
+
+  /** Every track a control could reach, with a MIDI channel for each. */
+  controlTracks(entry) {
+    const tracks = new Map();
+    for (const note of this.notes ?? []) if (!tracks.has(note.track)) tracks.set(note.track, note.channel);
+    for (const control of entry.controls) if (!tracks.has(control.track)) tracks.set(control.track, control.channel);
+    for (const track of Object.keys(this.trackGroups ?? {})) if (!tracks.has(track)) tracks.set(track, 0);
+    return tracks;
+  }
+
+  /**
+   * Send the control state in force at the unwrapped tick to the synth or
+   * MIDI Out at time: the latest CC7, CC11, CC10 and pitch bend per track
+   * in that lap, else the defaults (127, 127, 64, 0). MIDI Out sends CC7
+   * only for tracks whose lap has a CC7, so an untouched device volume stays.
+   */
+  applyControlState(tick, time, target) {
+    const { start, end } = this.loop;
+    const lap = loopLap(tick, start, end);
+    const position = tick - lap * (end - start);
+    const entry = this.performanceForLap(lap);
+    const state = controlStateAt(entry.controls, position);
+    const lapVolume = new Set(entry.controls.filter((c) => controlKey(c) === "volume").map((c) => c.track));
+    for (const [track, fallbackChannel] of this.controlTracks(entry)) {
+      const current = state.get(track) ?? {};
+      const channel = current.channel ?? fallbackChannel;
+      for (const key of CONTROL_KEYS) {
+        if (target === "midi" && key === "volume" && !lapVolume.has(track)) continue;
+        const value = current[key] ?? CONTROL_DEFAULTS[key];
+        const control =
+          key === "bend"
+            ? { tick: position, track, channel, kind: "pitch_bend", value }
+            : { tick: position, track, channel, kind: "cc", controller: KEY_CC[key], value };
+        this.dispatchControl(control, time, target);
+      }
+    }
+  }
+
+  /**
+   * At a lap wrap, send the controls that change from what the ending lap
+   * left in force to what the next lap has at its start. A control at the
+   * loop end itself (the reset after a span that ends there) is never
+   * scheduled inside its lap, so this is where it takes effect.
+   */
+  dispatchLapBoundary(lap, time, target) {
+    const { start, end } = this.loop;
+    const ending = this.performanceForLap(lap);
+    const next = this.performanceForLap(lap + 1);
+    const before = controlStateAt(ending.controls, end, { inclusive: false });
+    const after = controlStateAt(next.controls, start);
+    const tracks = new Map([...this.controlTracks(ending), ...this.controlTracks(next)]);
+    for (const [track, fallbackChannel] of tracks) {
+      const was = before.get(track) ?? {};
+      const now = after.get(track) ?? {};
+      const channel = now.channel ?? was.channel ?? fallbackChannel;
+      for (const key of CONTROL_KEYS) {
+        const value = now[key] ?? CONTROL_DEFAULTS[key];
+        if ((was[key] ?? CONTROL_DEFAULTS[key]) === value) continue;
+        const control =
+          key === "bend"
+            ? { tick: end, track, channel, kind: "pitch_bend", value }
+            : { tick: end, track, channel, kind: "cc", controller: KEY_CC[key], value };
+        this.dispatchControl(control, time, target);
+      }
+    }
+  }
+
+  /**
+   * Choke sounding synth voices that the newest evaluation of their lap no
+   * longer plays as scheduled: the note is gone, moved, or now ends before
+   * the voice would release. Live Stutter and Follow retrigger cleanly.
+   */
+  reconcileVoices(now) {
+    if (typeof this.synth.activeVoices !== "function") return;
+    const length = this.loop.end - this.loop.start;
+    for (const voice of this.synth.activeVoices(now)) {
+      if (!Number.isInteger(voice.lap) || !voice.note?.note_id) continue;
+      const entry = this.performanceForLap(voice.lap);
+      const found = entry.byId.get(voice.note.note_id);
+      if (!found || found.start_tick !== voice.note.start_tick) {
+        this.synth.choke(voice, now);
+        continue;
+      }
+      const endAt = this.clock.timeAt(found.start_tick + found.duration_tick + voice.lap * length);
+      if (endAt < voice.endAt - 1e-9) this.synth.choke(voice, Math.max(now, endAt));
+    }
   }
 
   channelsFor(hold) {
@@ -666,11 +843,15 @@ export class MusicLabAudioEngine {
     let entry = this.cache.get(key);
     if (!entry) {
       const perf = this.fx.evaluate(this.notes, spans, this.trackGroups, this.ppq, { digest: false });
+      // Source CC7, CC10, CC11 and pitch bend play under the FX controls.
+      const controls = mergeControls(this.sourceControls ?? [], perf.controls);
       entry = {
         spans,
         perf,
+        controls,
+        byId: new Map(perf.notes.map((n) => [n.note_id, n])),
         noteTicks: perf.notes.map((n) => n.start_tick),
-        controlTicks: perf.controls.map((c) => c.tick),
+        controlTicks: controls.map((c) => c.tick),
       };
       if (this.cache.size >= CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value);
       this.cache.set(key, entry);
@@ -687,16 +868,16 @@ export class MusicLabAudioEngine {
     this.syncWorkletLaps(now);
     if (this.internalAudio && this.synth) this.synthCursor = this.scheduleRange(this.synthCursor, horizon, "synth");
     if (this.midiOut && this.midi) this.midiCursor = this.scheduleRange(this.midiCursor, horizon, "midi");
+    const tick = this.currentTick(now);
     const done = Math.min(
       this.internalAudio && this.synth ? this.synthCursor : Infinity,
       this.midiOut && this.midi ? this.midiCursor : Infinity,
-      this.clock.unwrappedAt(now),
+      tick,
     );
     this.released = this.released.filter((hold) => hold.releaseTick > done);
-    const tick = this.clock.unwrappedAt(now);
     this.emit("playhead", {
-      tick: loopPosition(Math.max(tick, this.clock.startTick), this.loop.start, this.loop.end),
-      lap: loopLap(Math.max(tick, this.clock.startTick), this.loop.start, this.loop.end),
+      tick: loopPosition(tick, this.loop.start, this.loop.end),
+      lap: loopLap(tick, this.loop.start, this.loop.end),
       playing: true,
     });
   }
@@ -706,22 +887,26 @@ export class MusicLabAudioEngine {
     if (!(to > from)) return from;
     for (const segment of scheduleSegments(from, to, this.loop.start, this.loop.end)) {
       const entry = this.performanceForLap(segment.lap);
-      const { perf } = entry;
+      const { perf, controls } = entry;
       for (let i = lowerBound(entry.noteTicks, segment.fromTick); i < perf.notes.length; i += 1) {
         const note = perf.notes[i];
         if (note.start_tick >= segment.toTick) break;
-        this.dispatchNote(note, this.clock.timeAt(note.start_tick + segment.shift), entry.spans, target);
+        this.dispatchNote(note, this.clock.timeAt(note.start_tick + segment.shift), entry.spans, target, segment.lap);
       }
-      for (let i = lowerBound(entry.controlTicks, segment.fromTick); i < perf.controls.length; i += 1) {
-        const control = perf.controls[i];
+      for (let i = lowerBound(entry.controlTicks, segment.fromTick); i < controls.length; i += 1) {
+        const control = controls[i];
         if (control.tick >= segment.toTick) break;
         this.dispatchControl(control, this.clock.timeAt(control.tick + segment.shift), target);
+      }
+      // The lap ends inside this range: settle its controls before the next lap's tick 0.
+      if (segment.toTick === this.loop.end) {
+        this.dispatchLapBoundary(segment.lap, this.clock.timeAt(this.loop.end + segment.shift), target);
       }
     }
     return to;
   }
 
-  dispatchNote(note, time, spans, target) {
+  dispatchNote(note, time, spans, target, lap = null) {
     const duration = note.duration_tick * this.clock.spt;
     if (target === "midi") {
       this.midi.sendNoteOn(note.channel, note.pitch, note.velocity, this.midiTimestamp(time));
@@ -736,8 +921,11 @@ export class MusicLabAudioEngine {
         const cut = drumCutSamples(note, group, spans, this.timing, this.effects, shot.length);
         cutSeconds = cut / this.timing.sampleRate;
       }
+    } else if (this.timing) {
+      // A melodic release never rings into a later Mute.
+      cutSeconds = muteCutSamples(note, group, spans, this.timing, this.effects) / this.timing.sampleRate;
     }
-    this.synth.scheduleNote(note, time, duration, group, { cutSeconds });
+    this.synth.scheduleNote(note, time, duration, group, { cutSeconds, lap });
   }
 
   dispatchControl(control, time, target) {
@@ -753,7 +941,7 @@ export class MusicLabAudioEngine {
   /** Post the span lists of the current and next lap to the stem worklet. */
   syncWorkletLaps(now) {
     if (!this.worklet || !this.playing) return;
-    const lap = loopLap(Math.max(this.clock.unwrappedAt(now), this.clock.startTick), this.loop.start, this.loop.end);
+    const lap = loopLap(this.currentTick(now), this.loop.start, this.loop.end);
     for (const l of [lap, lap + 1]) {
       const spans = this.spansForLap(l);
       const key = canonicalJson(spans);
@@ -770,6 +958,7 @@ export class MusicLabAudioEngine {
   recordHold(hold, releaseTick) {
     const start = Math.floor(hold.pressTick);
     const end = Math.floor(releaseTick);
+    if (!(end > start)) return null; // A tap shorter than a tick records nothing.
     const { start: loopStart, end: loopEnd } = this.loop;
     const pieces = splitLoopHold(
       Math.floor(loopPosition(start, loopStart, loopEnd)),
@@ -793,6 +982,7 @@ export class MusicLabAudioEngine {
     );
     const ops = spans.map((span) => ({ op: "add_fx_span", fx_span: { ...span } }));
     this.persistedSpans = [...this.persistedSpans, ...spans];
+    for (const span of spans) this.optimistic.set(span.fx_id, span);
     this.cache.clear();
     this.worklet?.port.postMessage({ type: "spans", lap: null, spans: this.persistedSpans });
     this.emit("span-recorded", { ops, spans });
@@ -800,7 +990,14 @@ export class MusicLabAudioEngine {
     return ops;
   }
 
+  /**
+   * POST ops to /api/ops. Spans recorded optimistically and still waiting
+   * for their own save stay on top of the server's span list. A 409 means
+   * another tab or process changed the session: the engine reloads it and
+   * says so. Any failure rolls this batch back in the worklet and the UI.
+   */
   async persistOps(ops, spans = []) {
+    const ids = new Set(spans.map((span) => span.fx_id));
     try {
       const body = { ops };
       if (this.stateDigest) body.expected_digest = this.stateDigest;
@@ -809,21 +1006,75 @@ export class MusicLabAudioEngine {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      this.persistedSpans = state.fx_spans;
+      for (const id of ids) this.optimistic.delete(id);
       this.notes = state.notes;
       this.stateDigest = state.state_digest;
-      this.cache.clear();
-      this.worklet?.port.postMessage({ type: "spans", lap: null, spans: this.persistedSpans });
+      this.setPersistedSpans(this.withOptimistic(state.fx_spans));
+      this.saveError = null;
       this.emit("persisted", { ops, state });
       this.emitState();
       return state;
     } catch (error) {
-      const ids = new Set(spans.map((span) => span.fx_id));
-      this.persistedSpans = this.persistedSpans.filter((span) => !ids.has(span.fx_id));
-      this.cache.clear();
-      this.emit("error", { message: `Recording was not saved: ${error?.message ?? error}`, source: "persist", ops });
+      for (const id of ids) this.optimistic.delete(id);
+      this.saveError = error;
+      this.setPersistedSpans(this.persistedSpans.filter((span) => !ids.has(span.fx_id)));
+      let message = `Recording was not saved: ${error?.message ?? error}`;
+      if (error?.status === 409) {
+        try {
+          await this.reloadSession();
+          message = "Session changed elsewhere; reloaded.";
+        } catch (reloadError) {
+          message = `Session changed elsewhere and did not reload: ${reloadError?.message ?? reloadError}`;
+        }
+      }
+      this.emit("persist-failed", { ops, error, conflict: error?.status === 409 });
+      this.emit("error", { message, source: "persist", ops, conflict: error?.status === 409 });
+      this.emitState();
       return null;
     }
+  }
+
+  /** Server spans plus optimistic spans whose own save has not finished. */
+  withOptimistic(serverSpans) {
+    const present = new Set(serverSpans.map((span) => span.fx_id));
+    return [...serverSpans, ...[...this.optimistic.values()].filter((span) => !present.has(span.fx_id))];
+  }
+
+  /** Replace the persisted spans everywhere: evaluation cache, worklet and live refresh. */
+  setPersistedSpans(spans) {
+    this.persistedSpans = spans;
+    this.cache.clear();
+    this.worklet?.port.postMessage({ type: "spans", lap: null, spans: this.persistedSpans });
+    this.refreshLive();
+  }
+
+  /**
+   * Fetch /api/session and adopt its notes, spans, groups and digest
+   * without touching the transport, so playback carries on.
+   */
+  async reloadSession() {
+    const session = await this.getJson("/api/session");
+    this.session = session;
+    this.notes = session.notes ?? [];
+    this.sourceControls = session.controls ?? [];
+    this.trackGroups = { ...(session.track_groups ?? {}) };
+    this.stemGroups = { ...(session.stem_groups ?? {}) };
+    this.stateDigest = session.state_digest ?? null;
+    this.worklet?.port.postMessage({ type: "groups", stem_groups: this.stemGroups });
+    this.setPersistedSpans(this.withOptimistic(session.fx_spans ?? []));
+    this.emit("reloaded", { session });
+    return session;
+  }
+
+  /**
+   * Wait for every queued save. Resolves to { ok, error }: ok is false when
+   * the last save failed. The failure is reported once, so a retry proceeds.
+   */
+  async settle() {
+    await this.pending;
+    const error = this.saveError;
+    this.saveError = null;
+    return { ok: !error, error };
   }
 
   /** Stop playback and release audio. */

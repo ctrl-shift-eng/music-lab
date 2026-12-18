@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from music_lab.provenance import run_self_test, scan_repository
+from music_lab.provenance import _APPROVED_KIT_LOCKS, kit_hashes, run_self_test, scan_repository
 
 
 class ProvenanceTests(unittest.TestCase):
@@ -286,8 +286,14 @@ class KitAssetTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.kit = self.root / "vendor" / "cse-kit"
+        self.approved = set()
 
     git = ProvenanceTests.git
+
+    def scan(self, scan_commits=True, approved=None):
+        """Scan with the synthetic locks this test wrote approved, unless told otherwise."""
+        locks = self.approved if approved is None else approved
+        return scan_repository(self.root, scan_commits, approved_locks=frozenset(locks))
 
     def write_kit(self, files, manifest_files=None, lock_extra=None):
         """Write files under the kit plus a manifest and lock listing their hashes."""
@@ -303,24 +309,27 @@ class KitAssetTests(unittest.TestCase):
         lock_files = {rel: {"sha256": sha256(d)} for rel, d in listed.items()}
         lock_files["manifest.json"] = {"sha256": sha256(manifest)}
         lock_files.update(lock_extra or {})
-        (self.kit / "cse-kit.lock.json").write_text(json.dumps({"files": lock_files}))
+        lock = json.dumps({"files": lock_files}).encode()
+        (self.kit / "cse-kit.lock.json").write_bytes(lock)
+        self.approved.add(sha256(lock))
+        return lock
 
     def binary_hits(self, findings):
         return [hit for hit in findings if "binary or media content" in hit]
 
     def test_verified_kit_binaries_pass(self):
         self.write_kit({"fonts/Example.woff2": FONT, "png/mark.png": PNG})
-        self.assertEqual(scan_repository(self.root), [])
+        self.assertEqual(self.scan(), [])
 
     def test_modified_extra_and_disguised_binaries_fail(self):
         self.write_kit({"fonts/Example.woff2": FONT})
         (self.kit / "fonts" / "Extra.woff2").write_bytes(FONT + b"x")
         self.assertEqual(
-            self.binary_hits(scan_repository(self.root)),
+            self.binary_hits(self.scan()),
             ["vendor/cse-kit/fonts/Extra.woff2: binary or media content"],
         )
         (self.kit / "fonts" / "Example.woff2").write_bytes(FONT + b"changed")
-        self.assertEqual(len(self.binary_hits(scan_repository(self.root))), 2)
+        self.assertEqual(len(self.binary_hits(self.scan())), 2)
 
     def test_wrong_signature_place_or_type_fails(self):
         riff = b"RIFF\x00\x00\x00\x00WAVE"
@@ -329,7 +338,7 @@ class KitAssetTests(unittest.TestCase):
                 for child in sorted(self.root.rglob("*"), reverse=True):
                     child.unlink() if child.is_file() else child.rmdir()
                 self.write_kit({rel: riff if rel == "fonts/Fake.woff2" else FONT})
-                self.assertTrue(self.binary_hits(scan_repository(self.root)))
+                self.assertTrue(self.binary_hits(self.scan()))
 
     def test_outside_kit_fails(self):
         font = self.root / "assets" / "fonts" / "Example.woff2"
@@ -337,41 +346,83 @@ class KitAssetTests(unittest.TestCase):
         font.write_bytes(FONT)
         self.write_kit({"fonts/Example.woff2": FONT})
         self.assertEqual(
-            self.binary_hits(scan_repository(self.root)),
+            self.binary_hits(self.scan()),
             ["assets/fonts/Example.woff2: binary or media content"],
         )
 
     def test_manifest_and_lock_must_agree(self):
         self.write_kit({"fonts/Example.woff2": FONT})
         (self.kit / "cse-kit.lock.json").unlink()
-        self.assertTrue(self.binary_hits(scan_repository(self.root)))
+        self.assertTrue(self.binary_hits(self.scan()))
         self.write_kit(
             {"fonts/Example.woff2": FONT},
             lock_extra={"fonts/Example.woff2": {"sha256": "0" * 64}},
         )
-        self.assertTrue(self.binary_hits(scan_repository(self.root)))
+        self.assertTrue(self.binary_hits(self.scan()))
         self.write_kit({"fonts/Example.woff2": FONT})
         manifest = self.kit / "manifest.json"
         manifest.write_bytes(manifest.read_bytes() + b"\n")  # The lock no longer vouches for it.
-        self.assertTrue(self.binary_hits(scan_repository(self.root)))
+        self.assertTrue(self.binary_hits(self.scan()))
 
     def test_staged_and_committed_kit_binaries(self):
         self.git("init")
         self.write_kit({"fonts/Example.woff2": FONT})
         self.git("add", ".")
-        self.assertEqual(scan_repository(self.root, scan_commits=False), [])
+        self.assertEqual(self.scan(scan_commits=False), [])
         self.git("commit", "-m", "Pin the example kit")
-        self.assertEqual(scan_repository(self.root), [])
+        self.assertEqual(self.scan(), [])
         # A later commit swaps the font bytes but keeps the old manifest.
         (self.kit / "fonts" / "Example.woff2").write_bytes(FONT + b"swapped")
         self.git("add", ".")
         self.git("commit", "-m", "Change the example font")
-        self.assertTrue(self.binary_hits(scan_repository(self.root, scan_commits=False)))
+        self.assertTrue(self.binary_hits(self.scan(scan_commits=False)))
         # Restoring the font clears the tree, but the history still holds the swap.
         (self.kit / "fonts" / "Example.woff2").write_bytes(FONT)
         self.git("add", ".")
         self.git("commit", "-m", "Restore the example font")
-        self.assertEqual(scan_repository(self.root, scan_commits=False), [])
-        hits = self.binary_hits(scan_repository(self.root))
+        self.assertEqual(self.scan(scan_commits=False), [])
+        hits = self.binary_hits(self.scan())
         self.assertEqual(len(hits), 1)
         self.assertRegex(hits[0], r"^[0-9a-f]{40} vendor/cse-kit/fonts/Example.woff2:")
+
+    def test_self_attested_lock_is_not_trusted(self):
+        """C5: a manifest and lock that vouch for each other still need an approved lock."""
+        lock = self.write_kit({"fonts/Example.woff2": FONT})
+        self.assertEqual(self.scan(), [])
+        self.assertEqual(
+            self.binary_hits(self.scan(approved=set())),
+            ["vendor/cse-kit/fonts/Example.woff2: binary or media content"],
+        )
+        # The default allowlist holds only the pinned release lock.
+        self.assertTrue(self.binary_hits(scan_repository(self.root)))
+        manifest = (self.kit / "manifest.json").read_bytes()
+        self.assertEqual(kit_hashes(manifest, lock, frozenset()), {})
+        self.assertEqual(kit_hashes(manifest, lock, {sha256(lock)}), {"fonts/Example.woff2": sha256(FONT)})
+        self.assertEqual(kit_hashes(manifest, lock), {})
+
+    def test_pinned_release_lock_is_approved(self):
+        root = Path(__file__).resolve().parent.parent / "vendor" / "cse-kit"
+        manifest = (root / "manifest.json").read_bytes()
+        lock = (root / "cse-kit.lock.json").read_bytes()
+        self.assertIn(sha256(lock), _APPROVED_KIT_LOCKS)
+        self.assertTrue(kit_hashes(manifest, lock))
+
+    def test_kit_binary_committed_before_its_manifest_is_flagged(self):
+        """C6: a blob that passes in the index is scanned again in older trees."""
+        self.git("init")
+        path = self.kit / "fonts" / "Example.woff2"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(FONT)
+        self.git("add", ".")
+        self.git("commit", "-m", "Add a font before its kit manifest")
+        self.write_kit({"fonts/Example.woff2": FONT})
+        self.git("add", ".")
+        self.git("commit", "-m", "Add the kit manifest and lock")
+        self.assertEqual(self.scan(scan_commits=False), [])
+        hits = self.binary_hits(self.scan())
+        self.assertEqual(len(hits), 1, hits)
+        first = subprocess.run(
+            ["git", "-C", self.root, "rev-list", "--max-parents=0", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertTrue(hits[0].startswith(f"{first} vendor/cse-kit/fonts/Example.woff2:"), hits)

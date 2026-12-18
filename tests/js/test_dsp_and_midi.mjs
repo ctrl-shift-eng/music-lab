@@ -1068,6 +1068,9 @@ describe("Web MIDI bridge", () => {
       [0xe0, 0, 0],
       [0x80, 60, 0],
       [0xb0, 123, 0],
+      [0xe0, 0, 64],
+      [0xb0, 10, 64],
+      [0xb0, 11, 127],
     ]);
     assert.equal(out.sent[0].timestamp, 12.5);
     access.remove("o");

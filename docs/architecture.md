@@ -137,6 +137,11 @@ bit. `scripts/gen_punch_fx_golden.py` regenerates the vectors.
   MIDI notes and leave stem audio unchanged. The workbench shows a
   `MIDI only` badge on those pads when the target bus or track has a WAV
   stem with no linked MIDI track.
+- **Stem targets.** A track-scope span on `stem:<stem_id>` reaches only that
+  WAV stem. A bare track name reaches a stem of the same name only when no
+  MIDI track has that name, so a MIDI `Bass` and a WAV `Bass` stay apart.
+  Track-scope generators run only when the span's group matches the track's
+  group.
 
 ## Session directory
 
@@ -160,12 +165,13 @@ A session directory holds the inputs and three files that Music Lab owns.
 `127.0.0.1:8765`. `music-lab serve --demo` writes a synthetic four-bar
 groove to a temporary directory and removes it on exit. `--host` and
 `--port` change the address. `--port 0` picks a free port.
+`--allow-host NAME` adds a name to the Host allowlist and can repeat.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/health` | Version and demo flag. |
 | GET | `/api/spec` | The Punch-in FX spec. |
-| GET | `/api/session` | Tracks, stems, groups, notes, FX spans, state digest and renders. |
+| GET | `/api/session` | Tracks, stems, groups, notes, controls, FX spans, state digest and renders. |
 | GET | `/api/stems/<stem_id>` | One WAV stem, read only. |
 | GET | `/api/renders/<name>` | Download one render. |
 | POST | `/api/ops` | Apply `ops` (a list) or one `op`, with an optional `expected_digest`. |
@@ -179,9 +185,18 @@ current digest. Other paths serve the workbench from `web/` and the design
 system from `/vendor/cse-kit/`. Static files refuse hidden names, path
 traversal and symbolic links that leave their root.
 
-- **Loopback guard.** On a loopback bind, the server answers only requests
-  whose Host header names `127.0.0.1`, `localhost` or `::1`. Other names get
-  403, which blocks DNS rebinding.
+- **No authentication.** The server trusts every client that reaches it.
+  Run it only on your own machine or a trusted private network.
+- **Host allowlist.** On every bind, the server answers only requests whose
+  Host header names the concrete bind address, `127.0.0.1`, `localhost`,
+  `::1` or a name given with `--allow-host`. Other names get 403, which
+  blocks DNS rebinding. A wildcard bind such as `0.0.0.0` adds no names.
+- **Origin check.** POST requests with an `Origin` header whose host is not
+  on the allowlist get 403. GET and HEAD skip this check.
+- **Reverse proxies.** A proxy must forward the original Host header or
+  rewrite it to an allowed name. Otherwise add the proxy's public name with
+  `--allow-host`.
+- **HEAD.** Every GET route also answers HEAD with headers only.
 - **Bodies.** POST bodies need `Content-Type: application/json` and a
   `Content-Length` of at most 2 MiB. Duplicate JSON fields are invalid.
 - **Errors.** Every error is `{"error": "..."}` with no stack trace.

@@ -22,12 +22,13 @@ from .edit_log import (
     EditSession,
     FxSpan,
     NoteEvent,
-    append_op,
+    append_ops,
     apply_ops_full,
     load_ops,
 )
+from .atomic_io import replace_bytes
 from .fx_spec import GROUPS
-from .midi_io import DEFAULT_TEMPO_US, MidiDocument, read_midi, write_midi
+from .midi_io import DEFAULT_TEMPO_US, MidiDocument, encode_midi, read_midi, write_midi
 from .punch_fx import ControlEvent, Group, default_track_group, evaluate_punch_fx
 from .wav_render import (
     DEFAULT_SAMPLE_RATE,
@@ -52,7 +53,8 @@ RENDERS_DIR = "renders"
 MIDI_SUFFIXES = (".mid", ".midi")
 WAV_SUFFIXES = (".wav",)
 RENDER_SUFFIXES = (".mid", ".wav")
-_RENDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+MAX_RENDER_FILENAME = 96
+_RENDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,%d}" % (MAX_RENDER_FILENAME - 1))
 _STEM_PERCUSSION = re.compile(
     r"(?:^|[^a-z])(?:hi)?(?:drum|perc|kick|snare|hat|clap|tom|cymbal|beat|kit)"
 )
@@ -245,6 +247,24 @@ def _check_groups(name: str, value: object, known: Iterable[str] | None = None) 
     return dict(value)
 
 
+def _is_valid_render_filename(filename: object) -> bool:
+    """The one rule for a file in renders/, used to create, list and serve it.
+
+    The whole name, suffix included, is at most 96 characters of letters,
+    digits, '.', '_' and '-', starts with a letter or digit, ends in .mid or
+    .wav, and has no '..'. The stem before the suffix must not end in '.'.
+    """
+    if not isinstance(filename, str) or not filename.endswith(RENDER_SUFFIXES):
+        return False
+    stem = filename[: -len(".mid")]
+    return (
+        bool(stem)
+        and not stem.endswith(".")
+        and ".." not in filename
+        and _RENDER_NAME.fullmatch(filename) is not None
+    )
+
+
 def render_filename(name: str | None, suffix: str) -> str:
     """A safe file name in renders/. Defaults to bake-<UTC time><suffix>."""
     if suffix not in RENDER_SUFFIXES:
@@ -255,17 +275,13 @@ def render_filename(name: str | None, suffix: str) -> str:
         raise ValueError("render name must be a string")
     if name.casefold().endswith(suffix):
         name = name[: -len(suffix)]
-    if not _RENDER_NAME.fullmatch(name) or ".." in name:
-        raise ValueError("render name may use letters, digits, '.', '_' and '-' only")
-    return name + suffix
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1 << 16), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    filename = name + suffix
+    if not _is_valid_render_filename(filename):
+        raise ValueError(
+            "render name may use letters, digits, '.', '_' and '-' only, "
+            f"at most {MAX_RENDER_FILENAME} characters with the suffix, and must not end in '.'"
+        )
+    return filename
 
 
 class LocalSession:
@@ -287,6 +303,7 @@ class LocalSession:
         self._stems = {stem.stem_id: stem for stem in self.stems}
         self.base_notes = list(self.document.notes)
         self.track_overrides, self.stem_overrides = self._load_groups()
+        self._edits_stat: tuple[int, int, int] | None = None
         self._edits, self.op_count = self._load_edits()
 
     # Paths.
@@ -332,9 +349,19 @@ class LocalSession:
         stems = _check_groups("stem_groups", data.get("stem_groups", {}))
         return tracks, stems
 
+    def _edits_signature(self) -> tuple[int, int, int] | None:
+        """(inode, size, mtime) of edits.jsonl, or None when it is missing."""
+        try:
+            info = os.stat(self.root / EDITS_FILE, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        return (info.st_ino, info.st_size, info.st_mtime_ns)
+
     def _load_edits(self) -> tuple[EditSession, int]:
+        """Replay edits.jsonl. Records the file signature the replay saw."""
         session = EditSession(self.base_notes)
         path = self.edits_path
+        self._edits_stat = self._edits_signature()
         if not path.exists():
             return session, 0
         ops = load_ops(path)
@@ -393,7 +420,8 @@ class LocalSession:
     def total_ticks(self) -> int:
         """The session length in ticks, rounded up to whole bars."""
         numerator, denominator = self.document.time_signature
-        bar = self.ppq * 4 * numerator // denominator
+        # A bar is never shorter than one tick, like the browser's meter().
+        bar = max(1, self.ppq * 4 * numerator // denominator)
         end = max((n.start_tick + n.duration_tick for n in self.notes()), default=0)
         end = max([end, *(s.end_tick for s in self.fx_spans())])
         for stem in self.stems:
@@ -415,6 +443,7 @@ class LocalSession:
 
     def manifest(self) -> dict[str, object]:
         with self.lock:
+            self.refresh_edits()
             groups = self.track_groups()
             stem_groups = self.stem_groups()
             notes = self.notes()
@@ -472,6 +501,9 @@ class LocalSession:
                 "track_groups": groups,
                 "stem_groups": stem_groups,
                 "notes": [asdict(note) for note in notes],
+                # Source CC7, CC10, CC11 and pitch bend, so live playback hears
+                # what the offline MIDI and WAV bakes hear.
+                "controls": [control.to_dict() for control in self.document.controls],
                 "fx_spans": [span.to_dict() for span in self.fx_spans()],
                 "state_digest": self.digest(),
                 "op_count": self.op_count,
@@ -481,42 +513,63 @@ class LocalSession:
     # Edits.
 
     @contextmanager
-    def _file_lock(self, path: Path) -> Iterator[None]:
-        with path.open("ab") as handle:
+    def _file_lock(self, path: Path, *, shared: bool = False) -> Iterator[None]:
+        """flock edits.jsonl: exclusive for writers, shared for readers."""
+        with path.open("rb" if shared else "ab") as handle:
             if fcntl is not None:
-                fcntl.flock(handle, fcntl.LOCK_EX)
+                fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             try:
                 yield
             finally:
                 if fcntl is not None:
                     fcntl.flock(handle, fcntl.LOCK_UN)
 
+    def refresh_edits(self) -> bool:
+        """Reload edits.jsonl when another process changed it. True on reload."""
+        with self.lock:
+            if self._edits_signature() == self._edits_stat:
+                return False
+            path = self.edits_path
+            try:
+                with self._file_lock(path, shared=True):
+                    self._edits, self.op_count = self._load_edits()
+            except FileNotFoundError:
+                self._edits, self.op_count = self._load_edits()
+            return True
+
     def apply_ops(
         self, ops: Iterable[object], expected_digest: str | None = None
     ) -> dict[str, object]:
         """Validate every op, then apply and append them all, or none.
 
-        Ops may be EditOp values or their JSON objects. A stale
-        expected_digest raises DigestConflict before anything changes.
+        Ops may be EditOp values or their JSON objects. The file lock is
+        taken first, so another process serving the same directory cannot
+        interleave: the state is reloaded when edits.jsonl changed on disk,
+        then a stale expected_digest raises DigestConflict, then the batch
+        is dry-run and written with one append. Memory changes only after
+        the write succeeds.
         """
         parsed = [op if isinstance(op, EditOp) else EditOp.from_dict(op) for op in ops]
         if not parsed:
             raise ValueError("no operations")
         with self.lock:
-            current = self._edits.digest()
-            if expected_digest is not None and expected_digest != current:
-                raise DigestConflict(current)
-            apply_ops_full(self._edits.notes(), parsed, self._edits.fx_spans())  # Dry run.
             path = self.edits_path
-            try:
-                with self._file_lock(path):
-                    for op in parsed:
-                        append_op(path, op)
-                        self._edits.apply(op)
-                        self.op_count += 1
-            except OSError:
-                self._edits, self.op_count = self._load_edits()
-                raise
+            with self._file_lock(path):
+                if self._edits_signature() != self._edits_stat:
+                    self._edits, self.op_count = self._load_edits()
+                current = self._edits.digest()
+                if expected_digest is not None and expected_digest != current:
+                    raise DigestConflict(current)
+                apply_ops_full(self._edits.notes(), parsed, self._edits.fx_spans())  # Dry run.
+                try:
+                    append_ops(path, parsed)
+                except OSError:
+                    self._edits_stat = None  # Re-read the log before the next edit.
+                    raise
+                for op in parsed:
+                    self._edits.apply(op)
+                self.op_count += len(parsed)
+                self._edits_stat = self._edits_signature()
             return self.edit_state()
 
     def edit_state(self) -> dict[str, object]:
@@ -547,14 +600,8 @@ class LocalSession:
 
     @staticmethod
     def _replace(path: Path, data: bytes) -> None:
-        """Write a sibling temporary file, then rename it over the target."""
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            with temporary.open("xb") as handle:
-                handle.write(data)
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        """Write an exclusive sibling temporary file, then rename it over the target."""
+        replace_bytes(path, data)
 
     # Renders.
 
@@ -567,7 +614,7 @@ class LocalSession:
             return []
         out = []
         for entry in sorted(directory.iterdir(), key=lambda p: p.name):
-            if entry.suffix in RENDER_SUFFIXES and _regular_file(entry):
+            if _is_valid_render_filename(entry.name) and _regular_file(entry):
                 out.append(
                     {
                         "filename": entry.name,
@@ -580,14 +627,12 @@ class LocalSession:
 
     def render_file(self, filename: object) -> Path:
         """Find an existing render by bare file name. Raises KeyError."""
-        if (
-            not isinstance(filename, str)
-            or not _RENDER_NAME.fullmatch(filename)
-            or ".." in filename
-            or not filename.endswith(RENDER_SUFFIXES)
-        ):
+        if not _is_valid_render_filename(filename):
             raise KeyError(filename)
-        directory = self.renders_dir()
+        try:
+            directory = self.renders_dir()
+        except ValueError:
+            raise KeyError(filename) from None  # A linked renders/ is never served.
         path = directory / filename
         if not _regular_file(path) or path.resolve().parent != directory.resolve():
             raise KeyError(filename)
@@ -601,17 +646,26 @@ class LocalSession:
             raise ValueError(f"render target {filename} is not a regular file")
         return path
 
-    def _bake(self):
-        notes, spans = self._edits.notes(), self._edits.fx_spans()
-        groups = self.track_groups()
-        return notes, spans, groups, evaluate_punch_fx(notes, spans, groups, self.ppq)
+    def _snapshot(self) -> tuple[list[NoteEvent], list[FxSpan], dict[str, str], dict[str, str], int, str]:
+        """Copy what a bake needs under the lock, so rendering runs without it."""
+        with self.lock:
+            self.refresh_edits()
+            return (
+                self._edits.notes(),
+                self._edits.fx_spans(),
+                self.track_groups(),
+                self.stem_groups(),
+                self.total_ticks(),
+                self._edits.digest(),
+            )
 
     def bake_midi(self, name: str | None = None) -> dict[str, object]:
         """Write the baked Format 1 MIDI file to renders/."""
-        with self.lock:
-            path = self._render_target(name, ".mid")
-            notes, spans, _, baked = self._bake()
-            doc = MidiDocument(
+        path = self._render_target(name, ".mid")
+        notes, spans, groups, _, _, digest = self._snapshot()
+        baked = evaluate_punch_fx(notes, spans, groups, self.ppq)
+        data = encode_midi(
+            MidiDocument(
                 ppq=self.ppq,
                 notes=baked.notes,
                 controls=self.document.controls + baked.controls,
@@ -619,26 +673,24 @@ class LocalSession:
                 time_signature=self.document.time_signature,
                 tracks=self.document.tracks,
             )
-            temporary = path.with_name(f".{path.name}.tmp")
-            try:
-                write_midi(temporary, doc)
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-            return {
-                "filename": path.name,
-                "download_url": f"/api/renders/{path.name}",
-                "input_notes": len(notes),
-                "output_notes": len(baked.notes),
-                "fx_spans": len(spans),
-                "controls": len(baked.controls),
-                "state_digest": self._edits.digest(),
-                "baked_digest": baked.digest,
-                "sha256": _sha256(path),
-            }
+        )
+        replace_bytes(path, data)
+        return {
+            "filename": path.name,
+            "download_url": f"/api/renders/{path.name}",
+            "input_notes": len(notes),
+            "output_notes": len(baked.notes),
+            "fx_spans": len(spans),
+            "controls": len(baked.controls),
+            "state_digest": digest,
+            "baked_digest": baked.digest,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
 
-    def stem_audio(self, sample_rate: int = DEFAULT_SAMPLE_RATE) -> list[StemAudio]:
-        groups = self.stem_groups()
+    def stem_audio(
+        self, sample_rate: int = DEFAULT_SAMPLE_RATE, groups: Mapping[str, str] | None = None
+    ) -> list[StemAudio]:
+        groups = self.stem_groups() if groups is None else groups
         out = []
         for stem in self.stems:
             left, right = read_wav_stereo_f32(self.stem_file(stem.stem_id), sample_rate)
@@ -646,53 +698,55 @@ class LocalSession:
         return out
 
     def render(self, sample_rate: int = DEFAULT_SAMPLE_RATE) -> tuple[RenderResult, dict[str, object]]:
-        """Render MIDI, stems and FX in memory. Returns the audio and digests."""
+        """Render MIDI, stems and FX in memory. Returns the audio and digests.
+
+        The state is copied under the lock; the render itself runs without
+        it, so edits and other requests never wait for a long mix.
+        """
         check_sample_rate(sample_rate)
-        with self.lock:
-            _, spans, groups, baked = self._bake()
-            result = render_mix(
-                baked,
-                tempo_us=self.document.tempo_us,
-                fx_spans=spans,
-                track_groups=groups,
-                controls=self.document.controls,
-                stems=self.stem_audio(sample_rate),
-                sample_rate=sample_rate,
-                min_ticks=self.total_ticks(),
-            )
-            return result, {
-                "fx_spans": len(spans),
-                "stems": len(self.stems),
-                "state_digest": self._edits.digest(),
-                "baked_digest": baked.digest,
-            }
+        notes, spans, groups, stem_groups, total, digest = self._snapshot()
+        baked = evaluate_punch_fx(notes, spans, groups, self.ppq)
+        result = render_mix(
+            baked,
+            tempo_us=self.document.tempo_us,
+            fx_spans=spans,
+            track_groups=groups,
+            controls=self.document.controls,
+            stems=self.stem_audio(sample_rate, stem_groups),
+            sample_rate=sample_rate,
+            min_ticks=total,
+        )
+        return result, {
+            "fx_spans": len(spans),
+            "stems": len(self.stems),
+            "state_digest": digest,
+            "baked_digest": baked.digest,
+        }
 
     def bake_wav(
         self, name: str | None = None, sample_rate: int = DEFAULT_SAMPLE_RATE
     ) -> dict[str, object]:
         """Render MIDI, stems and FX to a stereo WAV preview in renders/."""
         check_sample_rate(sample_rate)
-        with self.lock:
-            path = self._render_target(name, ".wav")
-            result, info = self.render(sample_rate)
-            temporary = path.with_name(f".{path.name}.tmp")
-            try:
-                summary = render_wav(temporary, result)
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-            return {
-                "filename": path.name,
-                "download_url": f"/api/renders/{path.name}",
-                **summary,
-                **info,
-            }
+        path = self._render_target(name, ".wav")
+        result, info = self.render(sample_rate)
+        summary = render_wav(path, result)  # An exclusive temporary file, then a rename.
+        return {
+            "filename": path.name,
+            "download_url": f"/api/renders/{path.name}",
+            **summary,
+            **info,
+        }
 
     def source_paths(self) -> list[Path]:
         """The read-only input files: MIDI files and WAV stems."""
         return [self.root / name for name in self.midi_files] + [
             self.root / stem.filename for stem in self.stems
         ]
+
+    def protected_paths(self) -> list[Path]:
+        """Files an export must never replace: the inputs, edits.jsonl and track_groups.json."""
+        return [*self.source_paths(), self.root / EDITS_FILE, self.root / GROUPS_FILE]
 
 
 def demo_document() -> MidiDocument:

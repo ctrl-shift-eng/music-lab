@@ -312,5 +312,97 @@ class RenderMixTests(unittest.TestCase):
         self.assertGreater(result.duration_sec, 7.9)
 
 
+
+class CouncilRoundOneRenderTests(unittest.TestCase):
+    """C10, C13, C17 and C18 regressions in the offline renderer."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_stem_target_names_are_unambiguous(self):  # C10
+        bass = StemAudio("bass", "Bass", "melodic", [0.0], [0.0])
+        other = StemAudio("bass-2", "Bass", "melodic", [0.0], [0.0])
+        named = lambda track: span("mel_mute", scope="track", track=track)  # noqa: E731
+        self.assertTrue(bass.targeted_by(named("stem:bass")))
+        self.assertFalse(other.targeted_by(named("stem:bass")))
+        self.assertTrue(other.targeted_by(named("stem:bass-2")))
+        self.assertFalse(bass.targeted_by(named("stem:Bass")))
+        # Bare names from older logs still reach the stem.
+        self.assertTrue(bass.targeted_by(named("Bass")))
+        self.assertTrue(bass.targeted_by(named("bass")))
+        self.assertTrue(bass.targeted_by(span("mel_mute")))
+        # A bare name that is also a MIDI track means the MIDI track only.
+        self.assertFalse(bass.targeted_by(named("Bass"), {"Bass"}))
+        self.assertTrue(bass.targeted_by(named("stem:bass"), {"Bass"}))
+
+    def test_midi_bass_and_wav_bass_stay_apart(self):  # C10
+        notes = [NoteEvent("b", 36, 0, 1800, 100, 0, "Bass")]
+        tone = sine(TIMING.sample(1920), 330.0, 0.3)
+        stem = StemAudio("bass", "Bass", "melodic", tone, tone)
+
+        def mix(spans, stems=()):
+            baked = evaluate_punch_fx(notes, spans, None, 480)
+            return render_mix(
+                baked, tempo_us=500_000, fx_spans=spans, stems=stems, sample_rate=RATE, min_ticks=1920
+            )
+
+        window = slice(TIMING.sample(1000), TIMING.sample(1700))
+        midi_only, both = mix([]), mix([], [stem])
+        on_stem = mix([span("mel_mute", 960, 1920, "track", "stem:bass")], [stem])
+        self.assertEqual(on_stem.left[window], midi_only.left[window], "the stem is muted, MIDI Bass plays")
+        on_midi = mix([span("mel_mute", 960, 1920, "track", "Bass")], [stem])
+        stem_only = [a - b for a, b in zip(both.left[window], midi_only.left[window])]
+        for got, want in zip(on_midi.left[window], stem_only):
+            self.assertAlmostEqual(got, want, places=9)
+
+    def test_melodic_release_never_rings_into_a_later_mute(self):  # C13
+        notes = [NoteEvent("k", 60, 0, 900, 100, 0, "Keys")]
+        spans = [span("mel_mute", 900, 1920, "track", "Keys")]
+        baked = evaluate_punch_fx(notes, spans, None, 480)
+        result = render_mix(baked, tempo_us=500_000, fx_spans=spans, sample_rate=RATE, min_ticks=1920)
+        cut = TIMING.sample(900)
+        self.assertGreater(max(map(abs, result.left[cut - 200 : cut - 40])), 1e-3, "audible before the Mute")
+        self.assertEqual(max(map(abs, result.left[cut:])), 0.0, "silent from the Mute start")
+        plain = render_mix(evaluate_punch_fx(notes, [], None, 480), tempo_us=500_000, sample_rate=RATE)
+        self.assertGreater(max(map(abs, plain.left[cut : cut + 200])), 1e-3, "without Mute the release rings")
+        # A Mute that starts before the note does not cut it (Mute removes it instead).
+        early = [span("mel_mute", 0, 480, "track", "Keys")]
+        late = [NoteEvent("k", 60, 600, 300, 100, 0, "Keys")]
+        kept = render_mix(evaluate_punch_fx(late, early, None, 480), tempo_us=500_000, fx_spans=early, sample_rate=RATE)
+        self.assertGreater(max(map(abs, kept.left)), 1e-3)
+
+    def test_truncated_extensible_fmt_is_rejected(self):  # C17
+        good = wav_bytes([0.1, 0.2], bits=32, code=3, extensible=True)
+        size_at = good.index(b"fmt ") + 4
+        # The fmt chunk claims 40 bytes but the file ends after 24 of them.
+        truncated = good[: size_at + 4 + 24]
+        path = self.root / "short.wav"
+        path.write_bytes(truncated)
+        with self.assertRaisesRegex(ValueError, "fmt"):
+            read_wav_info(path)
+
+    def test_infinite_float_samples_become_silence(self):  # C17
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                path = self.root / f"inf{bits}.wav"
+                path.write_bytes(wav_bytes([0.5, math.inf, -math.inf, math.nan, -0.25], bits=bits, code=3))
+                left, _ = read_wav_stereo_f32(path, RATE)
+                self.assertEqual(list(left), [0.5, 0.0, 0.0, 0.0, -0.25])
+                stem = StemAudio("s", "S", "melodic", left, left)
+                mixed = render_mix(
+                    evaluate_punch_fx([], [], None, 480), tempo_us=500_000, stems=[stem], sample_rate=RATE
+                )
+                self.assertTrue(all(math.isfinite(v) for v in mixed.left))
+
+    def test_resampled_length_rounds_half_up(self):  # C18
+        path = self.root / "five.wav"
+        path.write_bytes(wav_bytes([0.0, 0.1, 0.2, 0.3, 0.4], rate=16000))
+        left, right = read_wav_stereo_f32(path, 8000)
+        self.assertEqual(len(left), 3)  # 2.5 frames round up, not to even.
+        self.assertEqual(len(right), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

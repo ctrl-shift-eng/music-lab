@@ -260,3 +260,179 @@ class SessionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CouncilRoundOneSessionTests(unittest.TestCase):
+    """Regressions for Council Round 1: atomic exports, batches, locking and names."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base / "session"
+        self.root.mkdir()
+        create_demo_session(self.root)
+
+    def test_bakes_never_follow_a_planted_temporary_symlink(self):  # C1
+        renders = self.root / "renders"
+        renders.mkdir()
+        outside = self.base / "outside.bin"
+        outside.write_bytes(b"keep")
+        for name in (".foo.mid.tmp", ".foo.wav.tmp"):
+            os.symlink(outside, renders / name)
+        session = LocalSession(self.root)
+        midi = session.bake_midi("foo")
+        wav = session.bake_wav("foo", 8000)
+        self.assertEqual(outside.read_bytes(), b"keep")
+        self.assertTrue((renders / ".foo.mid.tmp").is_symlink())
+        self.assertEqual(
+            sorted(p.name for p in renders.iterdir()), [".foo.mid.tmp", ".foo.wav.tmp", "foo.mid", "foo.wav"]
+        )
+        self.assertTrue((renders / "foo.mid").read_bytes().startswith(b"MThd"))
+        self.assertTrue((renders / "foo.wav").read_bytes().startswith(b"RIFF"))
+        self.assertEqual(midi["sha256"], hashlib.sha256((renders / "foo.mid").read_bytes()).hexdigest())
+        self.assertEqual(wav["sha256"], hashlib.sha256((renders / "foo.wav").read_bytes()).hexdigest())
+        self.assertEqual((renders / "foo.mid").stat().st_mode & 0o777, 0o644)
+
+    def test_failed_batch_write_changes_neither_the_log_nor_memory(self):  # C3
+        from unittest import mock
+
+        session = LocalSession(self.root)
+        session.apply_ops([span_op("fx1")])
+        before = session.edits_path.read_bytes()
+        state = session.edit_state()
+        with mock.patch("music_lab.session.append_ops", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                session.apply_ops([span_op("fx2", start=960, end=1920), span_op("fx3", start=0, end=480)])
+        self.assertEqual(session.edits_path.read_bytes(), before)
+        self.assertEqual(session.edit_state(), state)
+        session.apply_ops([span_op("fx2", start=960, end=1920)])
+        self.assertEqual([s.fx_id for s in LocalSession(self.root).fx_spans()], ["fx1", "fx2"])
+
+    def test_two_sessions_on_one_directory_never_corrupt_the_log(self):  # C4
+        import threading
+
+        first, second = LocalSession(self.root), LocalSession(self.root)
+        stale = second.digest()
+        first.apply_ops([span_op("fx1")], stale)
+        with self.assertRaises(DigestConflict) as caught:
+            second.apply_ops([span_op("fx2", start=960, end=1920)], stale)
+        self.assertEqual(caught.exception.current, first.digest())
+        with self.assertRaises(ValueError):
+            second.apply_ops([span_op("fx1", start=960, end=1920)])  # A duplicate fx_id is never written.
+        second.apply_ops([span_op("fx2", start=960, end=1920)], first.digest())
+        self.assertEqual(second.op_count, 2)
+        self.assertEqual([s["fx_id"] for s in first.manifest()["fx_spans"]], ["fx1", "fx2"])
+        self.assertEqual(first.op_count, 2)
+
+        errors = []
+
+        def record(session, index):
+            try:
+                session.apply_ops([span_op(f"t{index}", start=index * 10, end=index * 10 + 5)])
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=record, args=((first, second)[i % 2], i)) for i in range(12)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(errors, [])
+        ops = load_ops(self.root / "edits.jsonl")
+        self.assertEqual(len(ops), 14)
+        ids = [op.fx_span.fx_id for op in ops]
+        self.assertEqual(len(set(ids)), 14)
+        fresh = LocalSession(self.root)
+        self.assertEqual(fresh.op_count, 14)
+        self.assertEqual(first.manifest()["state_digest"], fresh.digest())
+        self.assertEqual(second.manifest()["state_digest"], fresh.digest())
+
+    def test_render_names_share_one_rule(self):  # C16
+        session = LocalSession(self.root)
+        longest = "a" * 92
+        for suffix in (".mid", ".wav"):
+            self.assertEqual(render_filename(longest, suffix), longest + suffix)
+            for bad in ("a" * 93, "a" * 96, "foo.", "foo..bar", ".foo", "a/b"):
+                with self.subTest(name=bad, suffix=suffix), self.assertRaises(ValueError):
+                    render_filename(bad, suffix)
+        result = session.bake_midi(longest)
+        self.assertEqual(len(result["filename"]), 96)
+        self.assertEqual(session.render_file(result["filename"]).name, result["filename"])
+        self.assertIn(result["filename"], [r["filename"] for r in session.renders()])
+        renders = self.root / "renders"
+        for name in ("a" * 93 + ".mid", "foo..mid", "x.MID"):
+            (renders / name).write_bytes(b"MThd")
+            with self.subTest(name=name), self.assertRaises(KeyError):
+                session.render_file(name)
+            self.assertNotIn(name, [r["filename"] for r in session.renders()])
+
+    def test_one_tick_bar_never_divides_by_zero(self):  # C20
+        root = self.base / "tiny"
+        root.mkdir()
+        write_midi(
+            root / "tiny.mid",
+            MidiDocument(ppq=1, notes=(NoteEvent("n", 60, 0, 3, 90, 0, "Keys"),), time_signature=(1, 8)),
+        )
+        session = LocalSession(root)
+        self.assertEqual(session.total_ticks(), 3)
+        self.assertEqual(session.manifest()["total_ticks"], 3)
+
+    def test_linked_renders_directory_is_not_found(self):  # C21
+        target = self.base / "elsewhere"
+        target.mkdir()
+        (target / "x.mid").write_bytes(b"MThd")
+        os.symlink(target, self.root / "renders")
+        session = LocalSession(self.root)
+        with self.assertRaises(KeyError):
+            session.render_file("x.mid")
+        self.assertEqual(session.renders(), [])
+
+    def test_manifest_carries_source_controls(self):  # C12
+        from music_lab.punch_fx import ControlEvent
+
+        controls = (
+            ControlEvent(0, "Keys", 0, "cc", 40, 7),
+            ControlEvent(0, "Keys", 0, "cc", 20, 10),
+            ControlEvent(240, "Keys", 0, "pitch_bend", 4096),
+        )
+        root = self.base / "controls"
+        root.mkdir()
+        write_midi(
+            root / "song.mid",
+            MidiDocument(ppq=480, notes=(NoteEvent("k", 60, 0, 960, 90, 0, "Keys"),), controls=controls),
+        )
+        manifest = LocalSession(root).manifest()
+        self.assertEqual(
+            [(c["tick"], c["kind"], c.get("controller"), c["value"]) for c in manifest["controls"]],
+            [(0, "cc", 7, 40), (0, "cc", 10, 20), (240, "pitch_bend", None, 4096)],
+        )
+        self.assertEqual(LocalSession(self.root).manifest()["controls"], [])
+
+    def test_wav_bake_renders_outside_the_session_lock(self):  # C21
+        import threading
+        from unittest import mock
+
+        from music_lab import session as session_module
+
+        session = LocalSession(self.root)
+        free = []
+        real = session_module.render_mix
+
+        def probe(*args, **kwargs):
+            def other():
+                got = session.lock.acquire(timeout=2)
+                free.append(got)
+                if got:
+                    session.lock.release()
+
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join(5)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(session_module, "render_mix", probe):
+            session.bake_wav("free", 8000)
+        self.assertEqual(free, [True])

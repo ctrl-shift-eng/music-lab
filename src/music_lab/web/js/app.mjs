@@ -236,7 +236,7 @@ function renderSpans() {
         "aria-pressed": span.fx_id === ui.selected ? "true" : "false",
         "data-fx-id": span.fx_id,
         "data-effect": span.effect,
-        text: describeSpan(span, ui.effects, ui.session.ppq, ui.session.time_signature),
+        text: describeSpan(span, ui.effects, ui.session.ppq, ui.session.time_signature, ui.session.stems),
       });
       button.addEventListener("click", () => selectSpan(span.fx_id === ui.selected ? null : span.fx_id));
       return el("li", {}, button);
@@ -244,7 +244,7 @@ function renderSpans() {
   );
   const selected = all.find((span) => span.fx_id === ui.selected);
   $("span-selected").textContent = selected
-    ? `Selected: ${describeSpanDetail(selected, ui.effects, ui.session.ppq, ui.session.time_signature)}`
+    ? `Selected: ${describeSpanDetail(selected, ui.effects, ui.session.ppq, ui.session.time_signature, ui.session.stems)}`
     : "No span selected. Click a span or pick one from the list.";
   for (const button of document.querySelectorAll("#span-edit button")) button.disabled = !selected;
   $("undo-span").disabled = !ui.recorded.some((ids) => ids.some((id) => all.some((s) => s.fx_id === id)));
@@ -439,7 +439,8 @@ function renderMeters(now) {
 
 function liveHolds() {
   if (!engine.playing || !engine.clock) return [];
-  const now = engine.clock.unwrappedAt(engine.now());
+  // Clamped to the start tick, so a press during the start delay never draws a sliver at the loop end.
+  const now = engine.currentTick();
   const live = [];
   for (const hold of engine.holds.values()) {
     if (hold.pressTick === null) continue;
@@ -512,8 +513,15 @@ async function undoLastSpan() {
 async function bake(kind) {
   const button = $(kind === "midi" ? "bake-midi" : "bake-wav");
   button.disabled = true;
-  setStatus(kind === "midi" ? "Baking MIDI" : "Rendering WAV");
   try {
+    // Bake only what the server has: wait for queued saves, and stop if the last one failed.
+    setStatus("Saving edits before the bake");
+    const saved = await engine.settle();
+    if (!saved.ok) {
+      setStatus(`Bake stopped: the last edit was not saved (${saved.error?.message ?? saved.error}). Check the spans, then bake again.`, "error");
+      return;
+    }
+    setStatus(kind === "midi" ? "Baking MIDI" : "Rendering WAV");
     const result = await engine.getJson(`/api/bake/${kind}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -692,6 +700,16 @@ function wire() {
     renderSpans();
   });
   engine.on("persisted", () => renderSpans());
+  engine.on("persist-failed", () => renderSpans());
+  engine.on("reloaded", ({ session }) => {
+    ui.session = session;
+    timeline.stems = session.stems ?? [];
+    ui.stripList = strips(session);
+    renderStrips();
+    renderRenders(session.renders ?? []);
+    renderSpans();
+    applyScope();
+  });
   engine.on("error", ({ message }) => setStatus(message, "error"));
 }
 
@@ -722,6 +740,7 @@ async function main() {
       timeSignature: session.time_signature,
       loop: engine.loop,
       effects: engine.effects,
+      stems: session.stems ?? [],
     });
     renderSpans();
     applyScope();

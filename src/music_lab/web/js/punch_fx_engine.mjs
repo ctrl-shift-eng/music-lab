@@ -246,6 +246,17 @@ function copyNote(note, span, suffix, changes) {
  * Build an engine bound to one spec. The engine exposes evaluate() plus the
  * track group and span helpers the live performance controller needs.
  */
+/**
+ * A single-track span aimed at a WAV stem names it "stem:<stem_id>", so a
+ * MIDI track and a stem with the same name stay apart. Such a span never
+ * touches MIDI notes or generates notes; see punch_fx.STEM_TARGET_PREFIX.
+ */
+export const STEM_TARGET_PREFIX = "stem:";
+
+export function isStemTarget(track) {
+  return typeof track === "string" && track.startsWith(STEM_TARGET_PREFIX);
+}
+
 export function createPunchFxEngine(spec) {
   if (!spec || spec.schema !== "music-lab.punch-fx-spec") throw new Error("not a Punch-in FX spec");
   const EFFECTS = new Map(spec.effects.map((effect) => [effect.id, effect]));
@@ -336,20 +347,26 @@ export function createPunchFxEngine(spec) {
     }
 
     targets(span, note) {
-      if (span.scope === "track" && note.track !== span.track) return false;
+      if (span.scope === "track" && (note.track !== span.track || isStemTarget(span.track))) return false;
       return this.group(note.track) === span.group;
     }
 
+    /** A single-track span reaches its MIDI track only when the groups agree. */
+    trackMatches(span) {
+      return !isStemTarget(span.track) && this.group(span.track) === span.group;
+    }
+
     targetTracks(span) {
-      if (span.scope === "track") return [span.track];
+      if (span.scope === "track") return this.trackMatches(span) ? [span.track] : [];
       return [...this.groups.entries()]
         .filter(([, group]) => group === span.group)
         .map(([track]) => track)
         .sort(compareText);
     }
 
+    /** The track generated notes go to, or null when the span generates nothing. */
     generatorTrack(span) {
-      if (span.scope === "track") return span.track;
+      if (span.scope === "track") return this.trackMatches(span) ? span.track : null;
       const tracks = this.targetTracks(span);
       return tracks.length ? tracks[0] : GENERATED_TRACK;
     }
@@ -385,6 +402,7 @@ export function createPunchFxEngine(spec) {
   function percFollow(ctx, span, notes) {
     const p = params(span);
     const track = ctx.generatorTrack(span);
+    if (track === null) return notes;
     const onsets = new Map();
     for (const note of ctx.source) {
       if (ctx.group(note.track) === "melodic" && inside(span, note.start_tick)) {
@@ -408,6 +426,7 @@ export function createPunchFxEngine(spec) {
   function kickSnareFill(ctx, span, notes) {
     const p = params(span);
     const track = ctx.generatorTrack(span);
+    if (track === null) return notes;
     const steps = ctx.grid(span);
     const count = steps.length;
     const rng = mulberry32(span.seed);
@@ -434,6 +453,7 @@ export function createPunchFxEngine(spec) {
   function hatGroove(ctx, span, notes) {
     const p = params(span);
     const track = ctx.generatorTrack(span);
+    if (track === null) return notes;
     const rng = mulberry32(span.seed);
     const swing = floorDiv(ctx.step, p.swing_divisor);
     for (const step of ctx.grid(span)) {
@@ -755,8 +775,14 @@ export function createPunchFxEngine(spec) {
     if (new Set(spans.map((s) => s.fx_id)).size !== spans.length) throw new Error("duplicate fx_id");
     for (const span of spans) {
       if (GENERATORS.has(span.effect)) {
-        const track = ctx.generatorTrack(span);
-        if (!ctx.groups.has(track)) ctx.groups.set(track, "percussion");
+        // A new track name becomes a percussion track. An existing track
+        // keeps its group, and a mismatched group or a stem gets no notes.
+        if (span.scope === "track") {
+          if (!isStemTarget(span.track) && !ctx.groups.has(span.track)) ctx.groups.set(span.track, "percussion");
+        } else {
+          const track = ctx.generatorTrack(span);
+          if (track !== null && !ctx.groups.has(track)) ctx.groups.set(track, "percussion");
+        }
       }
     }
     for (const stage of STAGES) {
