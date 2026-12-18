@@ -462,6 +462,8 @@ class SpanNode {
 export function stemTargetedBy(stem, span, midiTracks = null) {
   if (span.group !== stem.group) return false;
   if (span.scope === "group") return true;
+  // "midi:<name>" always means a MIDI track (punch_fx_engine.encodeMidiTarget).
+  if (typeof span.track === "string" && span.track.startsWith("midi:")) return false;
   if (typeof span.track === "string" && span.track.startsWith("stem:")) return span.track === `stem:${stem.stem_id}`;
   if (midiTracks && midiTracks.has(span.track)) return false;
   return span.track === stem.stem_id || span.track === stem.name;

@@ -8,7 +8,8 @@ headers it knows: the loopback names, a concrete bind address, and names
 added with allowed_hosts (--allow-host). That blocks DNS rebinding. A
 mutation (any method but GET and HEAD) with an Origin header must come from
 one of those host names too, so another site cannot post edits through a
-user's browser.
+user's browser. A loopback or bind-address Origin must also name this
+server's port, so a dev server on another local port cannot post either.
 """
 
 import json
@@ -114,6 +115,36 @@ def _normal_host(host: str) -> str:
     return host.strip().strip("[]").rstrip(".").lower()
 
 
+def _host_port(text: str) -> tuple[str, int | None]:
+    """Split "name", "name:port", "[v6]" or "[v6]:port" into (normal name, port)."""
+    text = text.strip()
+    if text.startswith("[") and "]" in text:
+        end = text.find("]")
+        name, rest = text[1:end], text[end + 1 :]
+    elif text.count(":") == 1:
+        name, rest = text.split(":")[0], ":" + text.split(":")[1]
+    else:
+        name, rest = text, ""
+    port: int | None = None
+    if rest:
+        if not rest.startswith(":") or not rest[1:].isdigit() or not 0 < int(rest[1:]) < 65536:
+            raise ValueError(f"invalid allowed host: {text!r}")
+        port = int(rest[1:])
+    return _normal_host(name), port
+
+
+def allowed_origin_ports(extra: Iterable[str] = ()) -> dict[str, frozenset[int] | None]:
+    """Per --allow-host name, the Origin ports it accepts; None means any standard port."""
+    ports: dict[str, set[int] | None] = {}
+    for host in extra:
+        name, port = _host_port(host)
+        if port is None:
+            ports[name] = None
+        elif ports.get(name, set()) is not None:
+            ports.setdefault(name, set()).add(port)  # type: ignore[union-attr]
+    return {name: None if value is None else frozenset(value) for name, value in ports.items()}
+
+
 def allowed_host_names(bind_host: str, extra: Iterable[str] = ()) -> frozenset[str]:
     """Host header names a server accepts: loopback, a concrete bind address, extras."""
     names = set(LOOPBACK_HOSTS)
@@ -137,7 +168,11 @@ class MusicLabServer(ThreadingHTTPServer):
         *, quiet: bool = False, web_root: Path = WEB_ROOT, kit_root: Path | None = None,
         allowed_hosts: Iterable[str] = (),
     ) -> None:
+        allowed_hosts = list(allowed_hosts)
         self.allowed_hosts = allowed_host_names(host, allowed_hosts)
+        self.origin_ports = allowed_origin_ports(allowed_hosts)
+        bound = _normal_host(host)
+        self.local_hosts = LOOPBACK_HOSTS | ({bound} if bound not in WILDCARD_HOSTS else set())
         if ":" in host:
             self.address_family = socket.AF_INET6
         super().__init__((host, port), MusicLabHandler)
@@ -159,9 +194,43 @@ class MusicLabServer(ThreadingHTTPServer):
         return self.server_address[1]
 
     @property
+    def wildcard(self) -> bool:
+        """True when the server listens on every interface (0.0.0.0 or ::)."""
+        return _normal_host(self.bind_host) in WILDCARD_HOSTS
+
+    @property
     def url(self) -> str:
-        host = f"[{self.bind_host}]" if ":" in self.bind_host else self.bind_host
+        """A URL that answers: wildcard binds print the loopback address."""
+        host = self.bind_host
+        if self.wildcard:
+            host = "::1" if ":" in host else "127.0.0.1"
+        host = f"[{host.strip('[]')}]" if ":" in host else host
         return f"http://{host}:{self.port}/"
+
+    def origin_allowed(self, origin: str) -> bool:
+        """True when a mutation's Origin names this server.
+
+        A loopback or bind-address Origin must use this server's port. An
+        --allow-host name with a port must match it exactly; without one,
+        the standard ports (80, 443) and this server's port are allowed.
+        """
+        try:
+            parts = urlsplit(origin.strip())
+            name, port = parts.hostname, parts.port
+        except ValueError:
+            return False
+        if parts.scheme not in ("http", "https") or not name:
+            return False
+        host = _normal_host(name)
+        if port is None:
+            port = 443 if parts.scheme == "https" else 80
+        if host in self.origin_ports:
+            ports = self.origin_ports[host]
+            if ports is None and port in (80, 443, self.port):
+                return True
+            if ports is not None and port in ports:
+                return True
+        return host in self.local_hosts and port == self.port
 
 
 class MusicLabHandler(BaseHTTPRequestHandler):
@@ -254,11 +323,7 @@ class MusicLabHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.FORBIDDEN, "host not allowed")
         origin = self.headers.get("Origin")
         if origin is not None and self.command not in _SAFE_METHODS:
-            try:
-                name = urlsplit(origin.strip()).hostname
-            except ValueError:
-                name = None
-            if name is None or _normal_host(name) not in allowed:
+            if not self.server.origin_allowed(origin):
                 raise ApiError(HTTPStatus.FORBIDDEN, "origin not allowed")
 
     def _body(self) -> dict[str, object]:

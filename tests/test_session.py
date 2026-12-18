@@ -156,6 +156,47 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(reloaded.digest(), state["state_digest"])
         self.assertEqual(reloaded.op_count, 2)
 
+    def test_failed_reload_retries_instead_of_using_stale_state(self):  # C4
+        from unittest import mock
+
+        import music_lab.session as session_module
+
+        first = self.demo()
+        other = LocalSession(self.root, demo=True)
+        other.apply_ops([span_op("fx-other")])
+        real = session_module.load_ops
+        with mock.patch.object(session_module, "load_ops", side_effect=OSError("transient read")):
+            with self.assertRaises(OSError):
+                first.apply_ops([span_op("fx-mine", start=960, end=1920)])
+        with mock.patch.object(session_module, "load_ops", side_effect=ValueError("torn line")):
+            with self.assertRaises(ValueError):
+                first.refresh_edits()
+        self.assertIs(session_module.load_ops, real)
+        state = first.apply_ops([span_op("fx-mine", start=960, end=1920)])
+        self.assertEqual(sorted(span["fx_id"] for span in state["fx_spans"]), ["fx-mine", "fx-other"])
+        self.assertEqual(state["op_count"], 2)
+        self.assertEqual(LocalSession(self.root).digest(), state["state_digest"])
+
+    def test_two_sessions_merge_group_changes(self):  # C30
+        (self.root / "Lead.wav").write_bytes(wav_bytes([0.0] * 10))
+        first = self.demo()
+        second = LocalSession(self.root, demo=True)
+        first.set_groups({"Keys": "percussion"})
+        second.set_groups({"Bass": "percussion"}, {"lead": "percussion"})
+        saved = json.loads((self.root / "track_groups.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["track_groups"], {"Bass": "percussion", "Keys": "percussion"})
+        self.assertEqual(saved["stem_groups"], {"lead": "percussion"})
+        # The first process sees the second's choices without a restart.
+        manifest = first.manifest()
+        self.assertEqual(manifest["track_groups"]["Bass"], "percussion")
+        self.assertEqual(manifest["stem_groups"], {"lead": "percussion"})
+        first.set_groups({"Keys": "melodic"})
+        saved = json.loads((self.root / "track_groups.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["track_groups"], {"Bass": "percussion", "Keys": "melodic"})
+        self.assertEqual(saved["stem_groups"], {"lead": "percussion"})
+        self.assertFalse((self.root / "edits.jsonl").exists())
+        self.assertEqual(second._snapshot()[2]["Keys"], "melodic")
+
     def test_broken_edit_log_reports_the_line(self):
         create_demo_session(self.root)
         (self.root / "edits.jsonl").write_text('{"op":"delete_note","note_id":"nope"}\n', encoding="utf-8")
@@ -292,7 +333,9 @@ class CouncilRoundOneSessionTests(unittest.TestCase):
         self.assertTrue((renders / "foo.wav").read_bytes().startswith(b"RIFF"))
         self.assertEqual(midi["sha256"], hashlib.sha256((renders / "foo.mid").read_bytes()).hexdigest())
         self.assertEqual(wav["sha256"], hashlib.sha256((renders / "foo.wav").read_bytes()).hexdigest())
-        self.assertEqual((renders / "foo.mid").stat().st_mode & 0o777, 0o644)
+        from music_lab.atomic_io import current_umask
+
+        self.assertEqual((renders / "foo.mid").stat().st_mode & 0o777, 0o666 & ~current_umask())
 
     def test_failed_batch_write_changes_neither_the_log_nor_memory(self):  # C3
         from unittest import mock
@@ -436,3 +479,53 @@ class CouncilRoundOneSessionTests(unittest.TestCase):
         with mock.patch.object(session_module, "render_mix", probe):
             session.bake_wav("free", 8000)
         self.assertEqual(free, [True])
+
+
+class AtomicModeTests(unittest.TestCase):
+    """C26: replacement keeps the old file's mode; new files follow the umask."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_replacement_keeps_a_private_mode(self):
+        from music_lab.atomic_io import replace_bytes
+
+        target = self.root / "private.json"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o600)
+        replace_bytes(target, b"new")
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        os.chmod(target, 0o640)
+        replace_bytes(target, b"newer")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+
+    def test_new_file_respects_the_umask(self):
+        from music_lab.atomic_io import current_umask, replace_bytes
+
+        previous = os.umask(0o077)
+        try:
+            self.assertEqual(current_umask(), 0o077)
+            replace_bytes(self.root / "strict.bin", b"x")
+            os.umask(0o027)
+            replace_bytes(self.root / "group.bin", b"x")
+        finally:
+            os.umask(previous)
+        self.assertEqual((self.root / "strict.bin").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / "group.bin").stat().st_mode & 0o777, 0o640)
+        self.assertEqual(current_umask(), previous)
+
+    def test_a_link_target_gets_the_default_mode(self):
+        from music_lab.atomic_io import current_umask, replace_bytes
+
+        outside = self.root / "outside"
+        outside.write_bytes(b"keep")
+        os.chmod(outside, 0o600)
+        link = self.root / "link"
+        os.symlink(outside, link)
+        replace_bytes(link, b"new")
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"keep")
+        self.assertEqual(link.stat().st_mode & 0o777, 0o666 & ~current_umask())

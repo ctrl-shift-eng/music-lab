@@ -134,7 +134,7 @@ a trusted private network. It answers only requests whose Host header names
 the bind address, `127.0.0.1`, `localhost` or `::1`, on every bind. Add
 other names with `--allow-host NAME`, which you can repeat. Requests that
 change state also need an `Origin` header that is absent or names an
-allowed host. A reverse proxy must forward the original Host header, or
+allowed host; a loopback Origin must also use the server's port. A reverse proxy must forward the original Host header, or
 rewrite it to an allowed name. Otherwise add the proxy's public name with
 `--allow-host`.
 

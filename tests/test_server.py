@@ -407,11 +407,50 @@ class HostOriginAndHeadTests(unittest.TestCase):
         self.assertEqual(response.status, 403)
         self.assertFalse((self.root / "renders").exists())
         # Same-origin and allowed-host origins reach the handler (400: the span is missing).
-        for origin in (f"http://127.0.0.1:{server.port}", "http://localhost:1", "https://music.example", None):
+        for origin in (f"http://127.0.0.1:{server.port}", f"http://localhost:{server.port}", "https://music.example", None):
             with self.subTest(origin=origin):
                 self.assertEqual(self.request(server, "POST", "/api/ops", origin=origin, body=op)[0].status, 400)
         # A read with a foreign Origin is still served: the browser enforces CORS on reads.
         self.assertEqual(self.request(server, "GET", "/api/health", origin="http://attacker.example")[0].status, 200)
+
+    def test_origin_port_must_match_for_local_names(self):
+        """C29: a dev server on another loopback port cannot post edits."""
+        server = self.start(allowed_hosts=["music.example", "proxy.example:8443"])
+        op = {"op": {"op": "delete_fx_span", "fx_id": "missing"}}
+        other = 5173 if server.port != 5173 else 5174
+        refused = (
+            f"http://localhost:{other}",
+            f"http://127.0.0.1:{other}",
+            f"http://[::1]:{other}",
+            "http://localhost",
+            f"https://music.example:{other}",
+            "https://proxy.example",
+            "https://proxy.example:9443",
+            f"ftp://127.0.0.1:{server.port}",
+        )
+        for origin in refused:
+            with self.subTest(origin=origin):
+                response, payload = self.request(server, "POST", "/api/ops", origin=origin, body=op)
+                self.assertEqual((response.status, json.loads(payload)), (403, {"error": "origin not allowed"}))
+        allowed = (
+            f"http://localhost:{server.port}",
+            f"http://[::1]:{server.port}",
+            "http://music.example",
+            "https://music.example:443",
+            f"http://music.example:{server.port}",
+            "https://proxy.example:8443",
+        )
+        for origin in allowed:
+            with self.subTest(origin=origin):
+                self.assertEqual(self.request(server, "POST", "/api/ops", origin=origin, body=op)[0].status, 400)
+
+    def test_wildcard_bind_prints_a_reachable_url(self):
+        """C28: 0.0.0.0 and :: print a loopback URL that passes the Host check."""
+        server = self.start("0.0.0.0")
+        self.assertTrue(server.wildcard)
+        self.assertEqual(server.url, f"http://127.0.0.1:{server.port}/")
+        self.assertEqual(self.request(server, "GET", "/api/health")[0].status, 200)
+        self.assertFalse(self.start("127.0.0.1").wildcard)
 
     def test_head_answers_get_routes_without_a_body(self):
         server = self.start()

@@ -181,10 +181,18 @@ export function midiFrequency(pitch) {
   return 440 * 2 ** ((pitch - 69) / 12);
 }
 
-function targets(span, track, group) {
+/**
+ * Whether span reaches a note's sound, like wav_render._targets. A stem
+ * overlay hit (note.stem_target set) answers to its own stem target and the
+ * group; a MIDI note to its track, named bare or as "midi:<name>".
+ */
+export function spanTargetsNote(span, note, group) {
   if (span.group !== group) return false;
   if (span.scope === "group") return true;
-  return span.track === track && !String(span.track).startsWith("stem:");
+  const track = String(span.track);
+  if (note.stem_target) return track === note.stem_target;
+  if (track.startsWith("stem:")) return false;
+  return (track.startsWith("midi:") ? track.slice(5) : track) === note.track;
 }
 
 /**
@@ -196,7 +204,7 @@ export function muteCutSamples(note, group, spans, timing, effects) {
   const start = timing.sample(note.start_tick);
   let cut = Infinity;
   for (const span of spans) {
-    if (!targets(span, note.track, group)) continue;
+    if (!spanTargetsNote(span, note, group)) continue;
     if (effects.get(span.effect)?.stem_dsp_mode !== "gain_ramp_silence") continue;
     if (note.start_tick < span.start_tick) cut = Math.min(cut, timing.sample(span.start_tick) - start);
   }
@@ -213,7 +221,7 @@ export function drumCutSamples(note, group, spans, timing, effects, shotLength) 
   const start = timing.sample(note.start_tick);
   let cut = shotLength;
   for (const span of spans) {
-    if (!targets(span, note.track, group)) continue;
+    if (!spanTargetsNote(span, note, group)) continue;
     const effect = effects.get(span.effect);
     const mode = effect.stem_dsp_mode;
     if (mode === "gain_ramp_silence" && note.start_tick < span.start_tick) {
@@ -477,11 +485,15 @@ export class SynthVoices {
     return [...this.voices].filter((voice) => voice.start <= when && voice.stopAt > when);
   }
 
-  /** Choke sounding voices that a new Mute targets: group and optional track. */
-  chokeWhere({ group, track = null }, when) {
+  /**
+   * Choke sounding voices that a new Mute targets: the group, and either a
+   * MIDI track name or a stem target ("stem:<id>", its overlay hits only).
+   */
+  chokeWhere({ group, track = null, stemTarget = null }, when) {
     for (const voice of [...this.voices]) {
       if (voice.group !== group) continue;
-      if (track !== null && voice.note.track !== track) continue;
+      if (stemTarget !== null && voice.note.stem_target !== stemTarget) continue;
+      if (track !== null && (voice.note.track !== track || voice.note.stem_target)) continue;
       if (voice.start <= when && voice.stopAt > when) this.choke(voice, when);
     }
   }

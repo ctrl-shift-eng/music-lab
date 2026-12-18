@@ -523,7 +523,12 @@ describe("C9: Web MIDI Out silences queued notes and MIDI In survives unplugging
     bridge.sendNoteOff(9, 36, 1300);
     out.sent.length = 0;
     bridge.allNotesOff([9], 1000);
-    assert.deepEqual(out.sent.slice(0, 3), [{ clear: true }, { bytes: [0x81, 62, 0], timestamp: 1500 }, { bytes: [0x89, 36, 0], timestamp: 1000 }]);
+    assert.deepEqual(out.sent.slice(0, 4), [
+      { clear: true },
+      { bytes: [0x81, 62, 0], timestamp: 1500 },
+      { bytes: [0xb9, 64, 0], timestamp: 1000 },
+      { bytes: [0x89, 36, 0], timestamp: 1000 },
+    ]);
     const plain = bridgeWithPort({ clear: false });
     await plain.bridge.connect();
     plain.bridge.selectOutput("o");

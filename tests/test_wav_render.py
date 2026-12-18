@@ -404,5 +404,100 @@ class CouncilRoundOneRenderTests(unittest.TestCase):
         self.assertEqual(len(right), 3)
 
 
+class CouncilRoundTwoRenderTests(unittest.TestCase):
+    """C22 and C25: stem overlays and unambiguous MIDI targets in the WAV render."""
+
+    def keys(self):
+        return [NoteEvent("k", 60, 0, 1800, 100, 0, "Keys")]
+
+    def mix(self, spans, stems, notes=None):
+        notes = self.keys() if notes is None else notes
+        baked = evaluate_punch_fx(notes, spans, None, 480)
+        return baked, render_mix(
+            baked, tempo_us=500_000, fx_spans=spans, stems=stems, sample_rate=RATE, min_ticks=1920
+        )
+
+    def test_fill_and_groove_on_a_drum_stem_play_beat_synced_hits(self):  # C22
+        from music_lab.punch_fx import evaluate_stem_overlay_notes
+
+        silence = [0.0] * TIMING.sample(1920)
+        drums = StemAudio("drums", "Drums", "percussion", silence, silence)
+        plain_baked, plain = self.mix([], [drums])
+        for effect in ("perc_kick_snare_fill", "perc_hat_groove"):
+            with self.subTest(effect=effect):
+                fill = span(effect, 0, 1920, "track", "stem:drums")
+                hits = evaluate_stem_overlay_notes([fill], {"drums": "percussion"}, 480)
+                self.assertTrue(hits)
+                self.assertTrue(all(hit.track == "stem:drums" and hit.channel == 9 for hit in hits))
+                swing = 120 // EFFECTS[effect]["params"].get("swing_divisor", 10**9)
+                self.assertTrue(all(hit.start_tick % 120 in (0, swing) for hit in hits), "on the sixteenth grid")
+                baked, result = self.mix([fill], [drums])
+                self.assertEqual(baked.notes, plain_baked.notes, "no MIDI track changes")
+                extra = [a - b for a, b in zip(result.left, plain.left)]
+                for hit in hits:
+                    at = TIMING.sample(hit.start_tick)
+                    self.assertGreater(max(map(abs, extra[at : at + 40])), 1e-3, f"hit at tick {hit.start_tick}")
+                # Mute on the stem or the percussion group silences the hits.
+                for mute in (
+                    span("perc_mute", 0, 1920, "track", "stem:drums", fx_id="m"),
+                    span("perc_mute", 0, 1920, fx_id="m"),
+                ):
+                    self.assertEqual(evaluate_stem_overlay_notes([fill, mute], {"drums": "percussion"}, 480), ())
+                    _, muted = self.mix([fill, mute], [drums])
+                    self.assertLess(
+                        max(abs(a - b) for a, b in zip(muted.left, self.mix([mute], [drums])[1].left)), 1e-12
+                    )
+                # A later Mute cuts a hit's tail at its start.
+                late = span("perc_mute", 960, 1920, "track", "stem:drums", fx_id="m")
+                kept = evaluate_stem_overlay_notes([fill, late], {"drums": "percussion"}, 480)
+                self.assertTrue(kept)
+                self.assertTrue(all(hit.start_tick < 960 and hit.start_tick + hit.duration_tick <= 960 for hit in kept))
+                _, cut = self.mix([fill, late], [drums])
+                tail = [a - b for a, b in zip(cut.left, plain.left)][TIMING.sample(960) :]
+                self.assertEqual(max(map(abs, tail)), 0.0)
+
+    def test_overlays_need_a_percussion_stem(self):  # C22
+        from music_lab.punch_fx import evaluate_stem_overlay_notes
+
+        fill = span("perc_kick_snare_fill", 0, 1920, "track", "stem:pad")
+        self.assertEqual(evaluate_stem_overlay_notes([fill], {"pad": "melodic"}, 480), ())
+        self.assertEqual(evaluate_stem_overlay_notes([fill], {}, 480), ())
+        group = span("perc_kick_snare_fill", 0, 1920)
+        self.assertEqual(evaluate_stem_overlay_notes([group], {"pad": "percussion"}, 480), ())
+
+    def test_midi_track_named_like_a_stem_is_reachable(self):  # C25
+        from music_lab.punch_fx import decode_midi_target, encode_midi_target, is_midi_target
+
+        self.assertEqual(encode_midi_target("stem:bass"), "midi:stem:bass")
+        self.assertEqual(encode_midi_target("midi:x"), "midi:midi:x")
+        self.assertEqual(encode_midi_target("Bass"), "Bass")
+        self.assertEqual(decode_midi_target("midi:stem:bass"), "stem:bass")
+        self.assertEqual(decode_midi_target("Bass"), "Bass")
+        self.assertTrue(is_midi_target("midi:stem:bass"))
+        self.assertFalse(is_midi_target("stem:bass"))
+        notes = [NoteEvent("b", 36, 0, 1800, 100, 0, "stem:bass")]
+        tone = sine(TIMING.sample(1920), 330.0, 0.3)
+        wav = StemAudio("bass", "Bass", "melodic", tone, tone)
+        on_midi = span("mel_mute", 960, 1920, "track", "midi:stem:bass")
+        on_wav = span("mel_mute", 960, 1920, "track", "stem:bass")
+        self.assertFalse(wav.targeted_by(on_midi, {"stem:bass"}))
+        self.assertTrue(wav.targeted_by(on_wav, {"stem:bass"}))
+        baked, _ = self.mix([on_midi], [wav], notes)
+        self.assertEqual([(n.start_tick, n.duration_tick) for n in baked.notes], [(0, 960)])
+        baked, _ = self.mix([on_wav], [wav], notes)
+        self.assertEqual([(n.start_tick, n.duration_tick) for n in baked.notes], [(0, 1800)])
+        window = slice(TIMING.sample(1000), TIMING.sample(1700))
+        _, midi_only = self.mix([], [], notes)
+        _, wav_muted = self.mix([on_wav], [wav], notes)
+        self.assertEqual(wav_muted.left[window], midi_only.left[window], "the WAV is muted, MIDI stem:bass plays")
+        # Controls and generators reach the MIDI track through its midi: target.
+        pan = span("mel_pan_sweep", 0, 960, "track", "midi:stem:bass")
+        baked = evaluate_punch_fx(notes, [pan], None, 480)
+        self.assertTrue(baked.controls and all(c.track == "stem:bass" for c in baked.controls))
+        fill = span("perc_hat_groove", 0, 960, "track", "midi:stem:drums")
+        baked = evaluate_punch_fx(notes, [fill], None, 480)
+        self.assertTrue(any(n.track == "stem:drums" for n in baked.notes))
+
+
 if __name__ == "__main__":
     unittest.main()

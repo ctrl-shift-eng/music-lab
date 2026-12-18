@@ -367,3 +367,28 @@ class OutputGuardAndAllowHostTests(ServeAndBakeWavTests):
         session = LocalSession(self.root)
         self.assertTrue(any("no authentication" in line for line in serve_summary("http://x/", session, "0.0.0.0")))
         self.assertFalse(any("no authentication" in line for line in serve_summary("http://x/", session, "127.0.0.1")))
+
+    def test_serve_wildcard_prints_reachable_loopback_url(self):
+        """C28: --host 0.0.0.0 prints a loopback URL that answers, plus an --allow-host note."""
+        import urllib.request
+
+        process = subprocess.Popen(
+            [sys.executable, "-m", "music_lab", "serve", "--demo", "--host", "0.0.0.0", "--port", "0", "--quiet"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.terminate)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.stdout.close)
+        lines = []
+        while not any(line.startswith("Press Ctrl+C") for line in lines):
+            line = process.stdout.readline()
+            self.assertTrue(line, process.stderr.read() if process.poll() is not None else "no output")
+            lines.append(line)
+        url = lines[0].split("serving ", 1)[1].strip()
+        self.assertTrue(url.startswith("http://127.0.0.1:"), url)
+        self.assertNotIn("0.0.0.0:", lines[0])
+        self.assertTrue(any("every interface (0.0.0.0)" in line and "--allow-host" in line for line in lines))
+        with urllib.request.urlopen(url + "api/health", timeout=10) as response:
+            self.assertEqual(response.status, 200)
+        process.terminate()

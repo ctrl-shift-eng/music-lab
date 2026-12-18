@@ -4,9 +4,9 @@
 // release the pads named by data/punch_fx_spec.json (midi_input and each
 // effect's midi_note). Other channels and notes are ignored.
 //
-// MIDI Out: the live performance (notes, CC10 pan, CC11 expression, pitch
-// bend) goes to one selected output port with timestamps, plus an
-// All Notes Off panic. The bridge remembers every note it queued with its
+// MIDI Out: the live performance (notes, source CCs such as CC64 sustain,
+// CC10 pan, CC11 expression, pitch bend) goes to one selected output port
+// with timestamps, plus an All Notes Off panic that releases sustain. The bridge remembers every note it queued with its
 // on and off times, so a panic, a stop or a live Mute can silence notes
 // that are sounding or still queued, and clearQueued() can drop queued
 // output (where the port supports clear()) without leaving notes hanging.
@@ -23,6 +23,7 @@ const NOTE_ON = 0x90;
 const CONTROL_CHANGE = 0xb0;
 const PITCH_BEND = 0xe0;
 const ALL_NOTES_OFF = 123;
+const SUSTAIN = 64;
 const PAN = 10;
 const EXPRESSION = 11;
 const DEFAULT_INPUT = "default";
@@ -130,7 +131,9 @@ export class WebMidiBridge {
     this.reason = this.requestAccess ? null : "Web MIDI is not available in this browser.";
     this.now = now;
     this.outputId = null;
-    this.sounding = []; // { channel, pitch, onTime, offTime } in performance.now() ms.
+    // { channel, pitch, onTime, offTime } in performance.now() ms, plus the
+    // engine's { noteId, lap, startTick } when it sent them.
+    this.sounding = [];
     this.inputHolds = new Map(); // input id -> Set of effect ids held from that input.
     this.inputPorts = new Map(); // input id -> port with our listener attached.
     this.listening = new Set();
@@ -257,11 +260,23 @@ export class WebMidiBridge {
     this.sounding = this.sounding.filter((entry) => entry.offTime > at);
   }
 
-  sendNoteOn(channel, pitch, velocity, timestamp) {
+  /** meta { noteId, lap, startTick } lets the engine revise the note later. */
+  sendNoteOn(channel, pitch, velocity, timestamp, meta = null) {
     const bytes = encodeNoteOn(channel, pitch, velocity);
     this.prune();
-    this.sounding.push({ channel, pitch, onTime: timestamp ?? this.now(), offTime: Infinity });
+    this.sounding.push({ channel, pitch, onTime: timestamp ?? this.now(), offTime: Infinity, ...(meta ?? {}) });
     return this.send(bytes, timestamp);
+  }
+
+  /** Whether the selected port can drop queued messages (MIDIOutput.clear()). */
+  canClear() {
+    return typeof this.output()?.clear === "function";
+  }
+
+  /** Send a sounding entry's Note Off at timestamp, earlier than queued. */
+  endNote(entry, timestamp) {
+    entry.offTime = timestamp;
+    return this.send(encodeNoteOff(entry.channel, entry.pitch), timestamp);
   }
 
   sendNoteOff(channel, pitch, timestamp) {
@@ -274,17 +289,20 @@ export class WebMidiBridge {
   /**
    * Drop every message queued on the output (MIDIOutput.clear()), so live
    * changes can be rescheduled. Notes already sounding at timestamp get
-   * their Note Off queued again; notes that had not started are forgotten.
-   * Returns false, and changes nothing, when the port cannot clear.
+   * their Note Off queued again at their (possibly revised) off time; notes
+   * that had not started are forgotten. Sounding notes on except channels
+   * stay listed without a new Note Off, for a caller that silences them at
+   * once. Returns false, and changes nothing, when the port cannot clear.
    */
-  clearQueued(timestamp = this.now()) {
+  clearQueued(timestamp = this.now(), { except = null } = {}) {
     const port = this.output();
     if (!port || typeof port.clear !== "function") return false;
     port.clear();
     const kept = [];
     for (const entry of this.sounding) {
-      if (entry.onTime > timestamp || entry.offTime <= timestamp) continue;
+      if (entry.onTime > timestamp || entry.offTime < timestamp) continue;
       kept.push(entry);
+      if (except?.includes(entry.channel)) continue;
       if (Number.isFinite(entry.offTime)) port.send(encodeNoteOff(entry.channel, entry.pitch), entry.offTime);
     }
     this.sounding = kept;
@@ -300,18 +318,22 @@ export class WebMidiBridge {
   }
 
   /**
-   * Silence the given channels (all 16 by default) at timestamp: Note Off
-   * for every note sounding or queued on them, then CC 123 All Notes Off,
-   * pitch bend centre, CC10 pan centre and CC11 full expression. All
-   * channels also clear the port's queue first, so queued Note Ons never
-   * fire after a stop or panic; for some channels clearQueued() keeps the
-   * other channels' Note Offs.
+   * Silence the given channels (all 16 by default) at timestamp: CC64
+   * sustain off, Note Off for every note sounding or queued on them, then
+   * CC 123 All Notes Off, pitch bend centre, CC10 pan centre and CC11 full
+   * expression. All channels also clear the port's queue first, so queued
+   * Note Ons never fire after a stop or panic; for some channels
+   * clearQueued() keeps the other channels' Note Offs. clear: false skips
+   * the clear, for a caller that has just cleared the queue itself.
    */
-  allNotesOff(channels = null, timestamp) {
+  allNotesOff(channels = null, timestamp, { clear = true } = {}) {
     const list = channels ?? Array.from({ length: 16 }, (_, i) => i);
-    this.prune(timestamp ?? this.now());
+    // Keep notes that end exactly now: a revised Note Off at this timestamp
+    // may not have been sent yet, and a second Note Off is harmless.
+    const at = timestamp ?? this.now();
+    this.sounding = this.sounding.filter((entry) => entry.offTime >= at);
     const port = this.output();
-    if (port && typeof port.clear === "function") {
+    if (clear && port && typeof port.clear === "function") {
       if (channels === null) {
         port.clear();
       } else {
@@ -322,6 +344,8 @@ export class WebMidiBridge {
         this.sounding.push(...mine);
       }
     }
+    // Sustain off first, so the Note Offs and CC 123 below really end the notes.
+    for (const channel of list) this.send(encodeControlChange(channel, SUSTAIN, 0), timestamp);
     const kept = [];
     for (const entry of this.sounding) {
       if (list.includes(entry.channel)) this.send(encodeNoteOff(entry.channel, entry.pitch), timestamp);

@@ -302,6 +302,7 @@ class LocalSession:
         self.stems = _scan_stems(wav_files, (t.name for t in self.source_tracks))
         self._stems = {stem.stem_id: stem for stem in self.stems}
         self.base_notes = list(self.document.notes)
+        self._groups_stat = self._groups_signature()
         self.track_overrides, self.stem_overrides = self._load_groups()
         self._edits_stat: tuple[int, int, int] | None = None
         self._edits, self.op_count = self._load_edits()
@@ -334,6 +335,24 @@ class LocalSession:
 
     # Loading.
 
+    def _groups_signature(self) -> tuple[int, int, int] | None:
+        """(inode, size, mtime) of track_groups.json, or None when it is missing."""
+        try:
+            info = os.stat(self.root / GROUPS_FILE, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+    def refresh_groups(self) -> bool:
+        """Reload track_groups.json when another process changed it. True on reload."""
+        with self.lock:
+            signature = self._groups_signature()
+            if signature == self._groups_stat:
+                return False
+            self.track_overrides, self.stem_overrides = self._load_groups()
+            self._groups_stat = signature
+            return True
+
     def _load_groups(self) -> tuple[dict[str, str], dict[str, str]]:
         path = self.groups_path
         if not path.exists():
@@ -358,11 +377,17 @@ class LocalSession:
         return (info.st_ino, info.st_size, info.st_mtime_ns)
 
     def _load_edits(self) -> tuple[EditSession, int]:
-        """Replay edits.jsonl. Records the file signature the replay saw."""
+        """Replay edits.jsonl. Records the file signature the replay saw.
+
+        The signature is taken before the read but stored only after the
+        replay succeeds, so a failed read leaves the old signature in place
+        and the next call reloads instead of trusting stale memory.
+        """
         session = EditSession(self.base_notes)
         path = self.edits_path
-        self._edits_stat = self._edits_signature()
-        if not path.exists():
+        signature = self._edits_signature()
+        if signature is None:
+            self._edits_stat = None
             return session, 0
         ops = load_ops(path)
         for number, op in enumerate(ops, 1):
@@ -370,6 +395,7 @@ class LocalSession:
                 session.apply(op)
             except ValueError as exc:
                 raise ValueError(f"{EDITS_FILE} line {number}: {exc}") from exc
+        self._edits_stat = signature
         return session, len(ops)
 
     # State.
@@ -444,6 +470,7 @@ class LocalSession:
     def manifest(self) -> dict[str, object]:
         with self.lock:
             self.refresh_edits()
+            self.refresh_groups()
             groups = self.track_groups()
             stem_groups = self.stem_groups()
             notes = self.notes()
@@ -524,6 +551,22 @@ class LocalSession:
                 if fcntl is not None:
                     fcntl.flock(handle, fcntl.LOCK_UN)
 
+    @contextmanager
+    def _directory_lock(self) -> Iterator[None]:
+        """flock the session directory itself: exclusive, creates no file."""
+        if fcntl is None:
+            yield
+            return
+        descriptor = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
     def refresh_edits(self) -> bool:
         """Reload edits.jsonl when another process changed it. True on reload."""
         with self.lock:
@@ -586,16 +629,25 @@ class LocalSession:
         track_groups: Mapping[str, str] | None = None,
         stem_groups: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
-        """Save group choices to track_groups.json. edits.jsonl is untouched."""
+        """Save group choices to track_groups.json. No edit op is written.
+
+        An exclusive lock on the session directory serialises writers
+        across processes, and the saved choices are re-read under it, so
+        two servers on the same directory merge their changes instead of
+        losing one. Locking the directory creates no edits.jsonl.
+        """
         tracks = _check_groups("track_groups", {} if track_groups is None else track_groups)
         stems = _check_groups("stem_groups", {} if stem_groups is None else stem_groups, self._stems)
         with self.lock:
-            new_tracks = {**self.track_overrides, **tracks}
-            new_stems = {**self.stem_overrides, **stems}
-            data = {"track_groups": new_tracks, "stem_groups": new_stems}
-            text = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
-            self._replace(self.groups_path, text.encode("utf-8"))
-            self.track_overrides, self.stem_overrides = new_tracks, new_stems
+            with self._directory_lock():
+                disk_tracks, disk_stems = self._load_groups()
+                new_tracks = {**disk_tracks, **tracks}
+                new_stems = {**disk_stems, **stems}
+                data = {"track_groups": new_tracks, "stem_groups": new_stems}
+                text = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+                self._replace(self.groups_path, text.encode("utf-8"))
+                self.track_overrides, self.stem_overrides = new_tracks, new_stems
+                self._groups_stat = self._groups_signature()
             return {"track_groups": self.track_groups(), "stem_groups": self.stem_groups()}
 
     @staticmethod
@@ -650,6 +702,7 @@ class LocalSession:
         """Copy what a bake needs under the lock, so rendering runs without it."""
         with self.lock:
             self.refresh_edits()
+            self.refresh_groups()
             return (
                 self._edits.notes(),
                 self._edits.fx_spans(),

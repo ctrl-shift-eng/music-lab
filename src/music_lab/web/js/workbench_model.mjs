@@ -3,6 +3,8 @@
 // Nothing here touches the DOM or audio, so Node tests cover the key map,
 // position readouts, MIDI-only badges, timeline packing and span edits.
 
+import { decodeMidiTarget, encodeMidiTarget, isMidiTarget } from "./punch_fx_engine.mjs";
+
 export const GROUP_ORDER = Object.freeze(["melodic", "percussion"]);
 export const GROUP_LABEL = Object.freeze({ melodic: "Melodic", percussion: "Percussion" });
 
@@ -90,6 +92,7 @@ export function targetLabel(track, stems = null) {
     const id = track.slice("stem:".length);
     return `${stemName(stems, id) ?? id} (WAV)`;
   }
+  if (isMidiTarget(track)) return `${decodeMidiTarget(track)} (MIDI)`;
   return track;
 }
 
@@ -97,13 +100,14 @@ export function targetLabel(track, stems = null) {
  * Strips for every MIDI track and WAV stem. kind is "midi" or "wav"; target
  * is the track name of a single-track span: the MIDI track name, or
  * "stem:<stem_id>" for a stem, so a stem and a track that share a name
- * ("Bass") never target each other.
+ * ("Bass") never target each other. A MIDI track whose own name starts with
+ * "stem:" or "midi:" is targeted as "midi:<name>" (encodeMidiTarget).
  */
 export function strips(session) {
   const tracks = (session.tracks ?? []).map((track) => ({
     kind: "midi",
     key: `midi:${track.name}`,
-    target: track.name,
+    target: encodeMidiTarget(track.name),
     name: track.name,
     group: track.group,
     detail: `${track.note_count} notes, ch ${track.channel + 1}`,

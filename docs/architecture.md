@@ -140,8 +140,13 @@ bit. `scripts/gen_punch_fx_golden.py` regenerates the vectors.
 - **Stem targets.** A track-scope span on `stem:<stem_id>` reaches only that
   WAV stem. A bare track name reaches a stem of the same name only when no
   MIDI track has that name, so a MIDI `Bass` and a WAV `Bass` stay apart.
-  Track-scope generators run only when the span's group matches the track's
-  group.
+  A MIDI track whose own name starts with `stem:` or `midi:` is targeted as
+  `midi:<name>`, which never reaches a stem. Track-scope generators run only
+  when the span's group matches the track's group.
+- **Stem overlays.** A track-scope Kick-snare fill or Hat groove on a
+  percussion stem adds no MIDI notes. The same generators make drum hits
+  that the synth plays over the stem, offline and live, never on MIDI Out.
+  A Mute on that stem or the percussion group silences them.
 
 ## Session directory
 
@@ -190,9 +195,13 @@ traversal and symbolic links that leave their root.
 - **Host allowlist.** On every bind, the server answers only requests whose
   Host header names the concrete bind address, `127.0.0.1`, `localhost`,
   `::1` or a name given with `--allow-host`. Other names get 403, which
-  blocks DNS rebinding. A wildcard bind such as `0.0.0.0` adds no names.
+  blocks DNS rebinding. A wildcard bind such as `0.0.0.0` adds no names,
+  so the server prints a loopback URL for it.
 - **Origin check.** POST requests with an `Origin` header whose host is not
-  on the allowlist get 403. GET and HEAD skip this check.
+  on the allowlist get 403. A loopback or bind-address Origin must also use
+  the server's port. An `--allow-host` name with a port must match it; one
+  without a port allows ports 80, 443 and the server's port. GET and HEAD
+  skip this check.
 - **Reverse proxies.** A proxy must forward the original Host header or
   rewrite it to an allowed name. Otherwise add the proxy's public name with
   `--allow-host`.
@@ -235,7 +244,8 @@ stereo PCM after a soft limiter. A built-in drum kit and harmonic
 oscillator play the baked MIDI, including CC7, CC10, CC11 and pitch bend.
 Stems get the DSP versions of the Punch-in FX. Mute runs last, so it always
 wins. The fill and hat overlays are the notes the FX engine generates, so
-the synthesizer plays them once on the percussion bus. Seeded noise makes
+the synthesizer plays them once on the percussion bus. On a single
+percussion stem they are drum hits from the same generators. Seeded noise makes
 every render byte-identical for the same inputs.
 
 The browser stem kernel, drum shots, envelopes, limiter and WAV decoder

@@ -23,12 +23,35 @@ _PERCUSSION_CHANNEL = _TRACK_RULES["percussion_channel_index"]
 GENERATED_TRACK = _TRACK_RULES["generated_percussion_track"]
 # A single-track span aimed at a WAV stem names it "stem:<stem_id>", so a
 # MIDI track and a stem that share a name ("Bass") stay apart. Such a span
-# never touches MIDI notes and never generates notes.
+# never touches MIDI notes and never generates MIDI notes.
 STEM_TARGET_PREFIX = "stem:"
+# A MIDI track whose own name starts with "stem:" or "midi:" is targeted as
+# "midi:<name>", so it never reads as a stem. Other MIDI tracks keep their
+# bare name, so older logs stay valid.
+MIDI_TARGET_PREFIX = "midi:"
 
 
 def is_stem_target(track: str | None) -> bool:
     return isinstance(track, str) and track.startswith(STEM_TARGET_PREFIX)
+
+
+def is_midi_target(track: str | None) -> bool:
+    """True for an explicit "midi:<name>" target."""
+    return isinstance(track, str) and track.startswith(MIDI_TARGET_PREFIX)
+
+
+def encode_midi_target(track: str) -> str:
+    """The single-track span target for MIDI track name."""
+    if track.startswith((STEM_TARGET_PREFIX, MIDI_TARGET_PREFIX)):
+        return MIDI_TARGET_PREFIX + track
+    return track
+
+
+def decode_midi_target(target: str) -> str:
+    """The MIDI track a non-stem target names."""
+    return target[len(MIDI_TARGET_PREFIX) :] if is_midi_target(target) else target
+
+
 _GENERATED_CHANNEL = _TRACK_RULES["generated_percussion_channel_index"]
 _STAGES = tuple(SPEC["evaluation"]["stages"])
 
@@ -148,24 +171,26 @@ class _Context:
         return 0
 
     def targets(self, span: FxSpan, note: NoteEvent) -> bool:
-        if span.scope == "track" and (note.track != span.track or is_stem_target(span.track)):
+        if span.scope == "track" and (
+            is_stem_target(span.track) or note.track != decode_midi_target(span.track)  # type: ignore[arg-type]
+        ):
             return False
         return self.group(note.track) == span.group
 
     def _track_matches(self, span: FxSpan) -> bool:
         """A single-track span reaches its MIDI track only when the groups agree."""
         assert span.track is not None
-        return not is_stem_target(span.track) and self.group(span.track) == span.group
+        return not is_stem_target(span.track) and self.group(decode_midi_target(span.track)) == span.group
 
     def target_tracks(self, span: FxSpan) -> list[str]:
         if span.scope == "track":
-            return [span.track] if self._track_matches(span) else []  # type: ignore[list-item]
+            return [decode_midi_target(span.track)] if self._track_matches(span) else []  # type: ignore[arg-type]
         return sorted(track for track, group in self.groups.items() if group == span.group)
 
     def generator_track(self, span: FxSpan) -> str | None:
         """The track generated notes go to, or None when the span generates nothing."""
         if span.scope == "track":
-            return span.track if self._track_matches(span) else None
+            return decode_midi_target(span.track) if self._track_matches(span) else None  # type: ignore[arg-type]
         tracks = self.target_tracks(span)
         return tracks[0] if tracks else GENERATED_TRACK
 
@@ -592,6 +617,51 @@ def performance_digest(
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+STEM_OVERLAY_EFFECTS = frozenset({"perc_kick_snare_fill", "perc_hat_groove"})
+_OVERLAY_TRACK = "stem overlay"
+
+
+def evaluate_stem_overlay_notes(
+    fx_spans: Iterable[FxSpan], stem_groups: Mapping[str, str], ppq: int = 480
+) -> tuple[NoteEvent, ...]:
+    """Drum hits that Kick-snare fill and Hat groove lay over a WAV stem.
+
+    A single-track fill or groove aimed at a percussion stem ("stem:<id>")
+    adds no MIDI notes. It plays these synthesized hits instead, made by the
+    same generators as the MIDI notes. Each hit's track is the stem target,
+    so the renderers can tell it from MIDI. A Mute on that stem or on the
+    percussion group wins, with the MIDI Mute rule: hits that start inside
+    it go, and a hit that crosses its start ends there.
+    """
+    spans = ordered_spans(fx_spans)
+    out: list[NoteEvent] = []
+    for span in spans:
+        if span.effect not in STEM_OVERLAY_EFFECTS or span.scope != "track":
+            continue
+        target = span.track
+        if not is_stem_target(target) or span.group != "percussion":
+            continue
+        if stem_groups.get(target[len(STEM_TARGET_PREFIX) :]) != "percussion":  # type: ignore[index]
+            continue
+        ctx = _Context([], {_OVERLAY_TRACK: "percussion"}, ppq)
+        runner = _HANDLERS[span.effect]["generate"]
+        hits = runner(ctx, replace(span, track=_OVERLAY_TRACK), [])
+        out.extend(replace(hit, track=target) for hit in hits)  # type: ignore[arg-type]
+    for span in spans:
+        if "mute" not in _HANDLERS[span.effect] or span.group != "percussion":
+            continue
+        kept = []
+        for note in out:
+            if (span.scope == "track" and note.track != span.track) or note.start_tick >= span.end_tick:
+                kept.append(note)
+            elif note.start_tick < span.start_tick:
+                if _end(note) > span.start_tick:
+                    note = replace(note, duration_tick=span.start_tick - note.start_tick)
+                kept.append(note)
+        out = kept
+    return tuple(sorted(out, key=_note_key))
+
+
 def evaluate_punch_fx(
     notes: Iterable[NoteEvent],
     fx_spans: Iterable[FxSpan],
@@ -617,7 +687,7 @@ def evaluate_punch_fx(
             # keeps its group, and a mismatched group or a stem gets no notes.
             if span.scope == "track":
                 if not is_stem_target(span.track):
-                    ctx.groups.setdefault(span.track, "percussion")  # type: ignore[arg-type]
+                    ctx.groups.setdefault(decode_midi_target(span.track), "percussion")  # type: ignore[arg-type]
             else:
                 track = ctx.generator_track(span)
                 if track is not None:

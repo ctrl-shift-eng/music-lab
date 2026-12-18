@@ -20,6 +20,7 @@ from .server import (
     DEFAULT_HOST,
     DEFAULT_PORT,
     KIT_DIR_ENV,
+    WILDCARD_HOSTS,
     is_loopback,
     kit_available,
     make_server,
@@ -92,6 +93,11 @@ def serve_summary(
         f"MIDI tracks: {len(session.source_tracks)}",
         f"WAV stems: {len(session.stems)}",
     ]
+    if host.strip("[]") in WILDCARD_HOSTS:
+        lines.append(
+            f"Note: listening on every interface ({host}). The URL above uses loopback; "
+            "LAN host names answer 403 until you add them with --allow-host."
+        )
     if not is_loopback(host):
         lines.append(
             "Note: browsers allow AudioWorklet and Web MIDI only on secure origins. "

@@ -257,6 +257,29 @@ export function isStemTarget(track) {
   return typeof track === "string" && track.startsWith(STEM_TARGET_PREFIX);
 }
 
+/**
+ * A MIDI track whose own name starts with "stem:" or "midi:" is targeted as
+ * "midi:<name>", so it never reads as a stem; other MIDI tracks keep their
+ * bare name. See punch_fx.MIDI_TARGET_PREFIX.
+ */
+export const MIDI_TARGET_PREFIX = "midi:";
+
+export function isMidiTarget(track) {
+  return typeof track === "string" && track.startsWith(MIDI_TARGET_PREFIX);
+}
+
+export function encodeMidiTarget(track) {
+  return track.startsWith(STEM_TARGET_PREFIX) || track.startsWith(MIDI_TARGET_PREFIX) ? MIDI_TARGET_PREFIX + track : track;
+}
+
+export function decodeMidiTarget(target) {
+  return isMidiTarget(target) ? target.slice(MIDI_TARGET_PREFIX.length) : target;
+}
+
+/** Kick-snare fill and Hat groove lay drum hits over a percussion WAV stem. */
+export const STEM_OVERLAY_EFFECTS = Object.freeze(["perc_kick_snare_fill", "perc_hat_groove"]);
+const OVERLAY_TRACK = "stem overlay";
+
 export function createPunchFxEngine(spec) {
   if (!spec || spec.schema !== "music-lab.punch-fx-spec") throw new Error("not a Punch-in FX spec");
   const EFFECTS = new Map(spec.effects.map((effect) => [effect.id, effect]));
@@ -347,17 +370,17 @@ export function createPunchFxEngine(spec) {
     }
 
     targets(span, note) {
-      if (span.scope === "track" && (note.track !== span.track || isStemTarget(span.track))) return false;
+      if (span.scope === "track" && (isStemTarget(span.track) || note.track !== decodeMidiTarget(span.track))) return false;
       return this.group(note.track) === span.group;
     }
 
     /** A single-track span reaches its MIDI track only when the groups agree. */
     trackMatches(span) {
-      return !isStemTarget(span.track) && this.group(span.track) === span.group;
+      return !isStemTarget(span.track) && this.group(decodeMidiTarget(span.track)) === span.group;
     }
 
     targetTracks(span) {
-      if (span.scope === "track") return this.trackMatches(span) ? [span.track] : [];
+      if (span.scope === "track") return this.trackMatches(span) ? [decodeMidiTarget(span.track)] : [];
       return [...this.groups.entries()]
         .filter(([, group]) => group === span.group)
         .map(([track]) => track)
@@ -366,7 +389,7 @@ export function createPunchFxEngine(spec) {
 
     /** The track generated notes go to, or null when the span generates nothing. */
     generatorTrack(span) {
-      if (span.scope === "track") return this.trackMatches(span) ? span.track : null;
+      if (span.scope === "track") return this.trackMatches(span) ? decodeMidiTarget(span.track) : null;
       const tracks = this.targetTracks(span);
       return tracks.length ? tracks[0] : GENERATED_TRACK;
     }
@@ -778,7 +801,8 @@ export function createPunchFxEngine(spec) {
         // A new track name becomes a percussion track. An existing track
         // keeps its group, and a mismatched group or a stem gets no notes.
         if (span.scope === "track") {
-          if (!isStemTarget(span.track) && !ctx.groups.has(span.track)) ctx.groups.set(span.track, "percussion");
+          const track = decodeMidiTarget(span.track);
+          if (!isStemTarget(span.track) && !ctx.groups.has(track)) ctx.groups.set(track, "percussion");
         } else {
           const track = ctx.generatorTrack(span);
           if (track !== null && !ctx.groups.has(track)) ctx.groups.set(track, "percussion");
@@ -801,9 +825,47 @@ export function createPunchFxEngine(spec) {
     };
   }
 
+  /**
+   * Drum hits that Kick-snare fill and Hat groove lay over a WAV stem, like
+   * punch_fx.evaluate_stem_overlay_notes. A single-track fill or groove aimed
+   * at a percussion stem ("stem:<id>") adds no MIDI notes; these hits play
+   * on the synth instead. Each hit's track is the stem target and it carries
+   * stem_target too. A Mute on that stem or the percussion group wins.
+   * stemGroups maps stem id to group.
+   */
+  function evaluateStemOverlayNotes(fxSpans, stemGroups = {}, ppq = 480) {
+    const spans = orderedSpans([...fxSpans].map(makeSpan));
+    let out = [];
+    for (const span of spans) {
+      if (!STEM_OVERLAY_EFFECTS.includes(span.effect) || span.scope !== "track") continue;
+      if (!isStemTarget(span.track) || span.group !== "percussion") continue;
+      const stemId = span.track.slice(STEM_TARGET_PREFIX.length);
+      const group = stemGroups instanceof Map ? stemGroups.get(stemId) : stemGroups?.[stemId];
+      if (group !== "percussion") continue;
+      const ctx = new Context([], { [OVERLAY_TRACK]: "percussion" }, ppq);
+      const hits = HANDLERS[span.effect].generate(ctx, { ...span, track: OVERLAY_TRACK }, []);
+      for (const hit of hits) out.push(makeNote({ ...hit, track: span.track }));
+    }
+    for (const span of spans) {
+      if (!HANDLERS[span.effect].mute || span.group !== "percussion") continue;
+      const kept = [];
+      for (let note of out) {
+        if ((span.scope === "track" && note.track !== span.track) || note.start_tick >= span.end_tick) {
+          kept.push(note);
+        } else if (note.start_tick < span.start_tick) {
+          if (noteEnd(note) > span.start_tick) note = withChanges(note, { duration_tick: span.start_tick - note.start_tick });
+          kept.push(note);
+        }
+      }
+      out = kept;
+    }
+    return sortNotes(out).map((note) => Object.freeze({ ...note, stem_target: note.track }));
+  }
+
   return Object.freeze({
     spec,
     effects: EFFECTS,
+    evaluateStemOverlayNotes,
     stages: STAGES,
     generatedTrack: GENERATED_TRACK,
     makeSpan,

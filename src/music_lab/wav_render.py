@@ -28,7 +28,10 @@ from .punch_fx import (
     STEM_TARGET_PREFIX,
     BakedPerformance,
     ControlEvent,
+    decode_midi_target,
     default_track_group,
+    evaluate_stem_overlay_notes,
+    is_midi_target,
     is_stem_target,
     mulberry32,
 )
@@ -433,10 +436,15 @@ class _DrumKit:
         raise AssertionError(kind)
 
 
-def _targets(span: FxSpan, track: str, group: str) -> bool:
+def _targets(span: FxSpan, track: str, group: str, stem_target: str | None = None) -> bool:
+    """Whether span reaches a sound on track. stem_target marks a stem overlay hit."""
     if span.group != group:
         return False
-    return span.scope == "group" or (span.track == track and not is_stem_target(span.track))
+    if span.scope == "group":
+        return True
+    if stem_target is not None:
+        return span.track == stem_target
+    return not is_stem_target(span.track) and decode_midi_target(span.track) == track  # type: ignore[arg-type]
 
 
 def _adsr(n: int, off: int, rate: int) -> float:
@@ -475,6 +483,7 @@ class _Synth:
         self.groups = dict(groups)
         self.spans = spans
         self.kit = _DrumKit(timing.sample_rate)
+        self.neutral = _Curves(())  # Stem overlay hits play at centre and full level.
 
     def group(self, note: NoteEvent) -> str:
         if note.track not in self.groups:
@@ -518,15 +527,22 @@ class _Synth:
             else:
                 self._tone(note, left, right)
 
-    def _drum(self, note: NoteEvent, left: list[float], right: list[float]) -> None:
+    def render_overlay(self, notes: Iterable[NoteEvent], left: list[float], right: list[float]) -> None:
+        """Render stem overlay hits; each note's track is its "stem:<id>" target."""
+        for note in notes:
+            self._drum(note, left, right, stem_target=note.track)
+
+    def _drum(
+        self, note: NoteEvent, left: list[float], right: list[float], *, stem_target: str | None = None
+    ) -> None:
         timing, rate = self.timing, self.timing.sample_rate
         shot = self.kit.shot(note.pitch)
         start = timing.sample(note.start_tick)
         cut = len(shot)
-        group = self.group(note)
+        group = "percussion" if stem_target is not None else self.group(note)
         # Mute and the short gate also choke drum tails, so mute wins on audio too.
         for span in self.spans:
-            if not _targets(span, note.track, group):
+            if not _targets(span, note.track, group, stem_target):
                 continue
             mode = EFFECTS[span.effect]["stem_dsp_mode"]
             if mode == "gain_ramp_silence" and note.start_tick < span.start_tick:
@@ -542,7 +558,8 @@ class _Synth:
             values[cut - fade :] = [
                 v * (fade - i) / fade for i, v in enumerate(values[cut - fade :])
             ]
-        gl, gr = self.curves.gains(note.track, note.start_tick)
+        curves = self.curves if stem_target is None else self.neutral
+        gl, gr = curves.gains(note.track, note.start_tick)
         level = MIDI_BUS_GAIN * note.velocity / 127
         _mix(left, start, values, gl * level)
         _mix(right, start, values, gr * level)
@@ -603,7 +620,8 @@ _STEM_STAGES = {
     "lfo_pan_sweep": 3,
     "gain_ramp_silence": 9,
 }
-# Overlays come from the generated notes, and Follow and Random leap need MIDI.
+# Overlays never change the stem audio: render_mix plays their drum hits
+# (punch_fx.evaluate_stem_overlay_notes). Follow and Random leap need MIDI.
 STEM_NO_OP_MODES = frozenset({"midi_only", "synth_fill_overlay", "synth_hat_overlay"})
 assert {e["stem_dsp_mode"] for e in EFFECTS.values()} == set(_STEM_STAGES) | STEM_NO_OP_MODES
 
@@ -628,6 +646,8 @@ class StemAudio:
             return False
         if span.scope == "group":
             return True
+        if is_midi_target(span.track):
+            return False
         if is_stem_target(span.track):
             return span.track == STEM_TARGET_PREFIX + self.stem_id
         return span.track in (self.stem_id, self.name) and span.track not in set(midi_tracks)
@@ -915,13 +935,18 @@ def render_mix(
     spans = list(fx_spans)
     synth = _Synth(timing, [*controls, *performance.controls], track_groups or {}, spans)
     stems = list(stems)
+    # Kick-snare fill and Hat groove aimed at a percussion stem play drum hits.
+    overlay = evaluate_stem_overlay_notes(spans, {stem.stem_id: stem.group for stem in stems}, performance.ppq)
     length = timing.sample(max(0, min_ticks))
     for note in performance.notes:
         length = max(length, timing.sample(note.start_tick) + synth.tail(note))
+    for note in overlay:
+        length = max(length, timing.sample(note.start_tick) + len(synth.kit.shot(note.pitch)))
     for stem in stems:
         length = max(length, len(stem.left))
     left, right = [0.0] * length, [0.0] * length
     synth.render(performance.notes, left, right)
+    synth.render_overlay(overlay, left, right)
     midi_tracks = frozenset(
         [*(track_groups or {}), *(n.track for n in performance.notes), *(c.track for c in performance.controls)]
     )
