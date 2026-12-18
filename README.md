@@ -18,6 +18,8 @@ Audio playback and the web workbench are on the [roadmap](docs/roadmap.md).
 ## Quickstart
 
 Use Python 3.11 or later. The CLI and tests use the standard library.
+The gate also runs the browser engine tests with Node.js 20 or later and its
+built-in test runner. There are no npm packages and no build step.
 Run these commands from the repository root with Git installed.
 
 ```sh

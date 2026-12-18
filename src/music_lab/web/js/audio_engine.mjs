@@ -1,0 +1,839 @@
+// The live Punch-in FX transport and performance engine.
+//
+// MusicLabAudioEngine loads a session from the local server, plays its loop
+// with a lookahead scheduler, turns pad holds into live FX spans, and drives
+// the built-in synth (synth_voices.mjs), the stem AudioWorklet
+// (dsp_worklet.js) and Web MIDI Out (midi_bridge.mjs). The UI binds to its
+// methods and events; the engine never touches the DOM.
+//
+// Ticks: the transport counts "unwrapped" ticks that grow forever from the
+// start tick. Lap n of the loop [loopStart, loopEnd) covers unwrapped ticks
+// loopStart + n * L to loopStart + (n + 1) * L, and lap 0 holds the start
+// tick. A held pad covers the unwrapped ticks from its press to its release,
+// so each lap gets its own span list: the persisted fx_spans plus the part
+// of every hold inside that lap.
+//
+// Every dependency (fetch, AudioContext, worklet node, timers, clocks, ids
+// and seeds) is injectable, so Node tests run the engine headless.
+
+import { canonicalJson, createPunchFxEngine, mergeLiveSpans, splitLoopHold } from "./punch_fx_engine.mjs";
+import { Timing, decodeWavStereo } from "./stem_dsp_kernel.mjs";
+import { SynthVoices, drumCutSamples } from "./synth_voices.mjs";
+import { WebMidiBridge } from "./midi_bridge.mjs";
+
+export const PROCESSOR_NAME = "music-lab-punch-fx-processor";
+export const DEFAULT_LOOKAHEAD_SEC = 0.1;
+export const DEFAULT_TICK_MS = 25;
+export const START_DELAY_SEC = 0.06;
+const CACHE_LIMIT = 16;
+
+// Capabilities.
+
+/**
+ * What this page can do. AudioWorklet and Web MIDI need a secure context
+ * (HTTPS, localhost or 127.0.0.1). On an insecure origin the synth still
+ * plays, stems and MIDI do not, and banner explains how to fix it.
+ */
+export function detectCapabilities(env = globalThis) {
+  const secureContext = env.isSecureContext === true;
+  const AudioContextClass = env.AudioContext || env.webkitAudioContext || null;
+  const audioContext = typeof AudioContextClass === "function";
+  // AudioWorkletNode is only exposed in secure contexts.
+  const audioWorklet = audioContext && secureContext && typeof env.AudioWorkletNode === "function";
+  const webMidi = secureContext && typeof env.navigator?.requestMIDIAccess === "function";
+  const warnings = [];
+  let banner = null;
+  if (!secureContext) {
+    const origin = env.location?.origin ?? "this origin";
+    banner =
+      `Music Lab is open on an insecure origin (${origin}). Browsers turn off AudioWorklet stems and Web MIDI there. ` +
+      "Open it on http://localhost or http://127.0.0.1, or behind an HTTPS reverse proxy.";
+    warnings.push("insecure-context");
+  }
+  if (!audioContext) {
+    banner = banner ?? "This browser has no Web Audio support, so Music Lab cannot play audio.";
+    warnings.push("no-web-audio");
+  } else if (!audioWorklet) {
+    warnings.push("no-audio-worklet");
+    banner = banner ?? "This browser has no AudioWorklet, so WAV stems will not play. MIDI tracks still play.";
+  }
+  if (!webMidi) warnings.push("no-web-midi");
+  return {
+    secureContext,
+    audioContext,
+    audioWorklet,
+    webMidi,
+    canPlay: audioContext,
+    canPlayStems: audioWorklet,
+    warnings,
+    banner,
+  };
+}
+
+// Tick and time math.
+
+export function secondsPerTick(tempoUs, ppq) {
+  return tempoUs / 1_000_000 / ppq;
+}
+
+/** The lap of an unwrapped tick; lap 0 holds the loop start. */
+export function loopLap(unwrapped, loopStart, loopEnd) {
+  return Math.floor((unwrapped - loopStart) / (loopEnd - loopStart));
+}
+
+/** The loop position of an unwrapped tick. */
+export function loopPosition(unwrapped, loopStart, loopEnd) {
+  const length = loopEnd - loopStart;
+  return unwrapped - loopLap(unwrapped, loopStart, loopEnd) * length;
+}
+
+/**
+ * Split the unwrapped range [from, to) at loop boundaries. Each segment is
+ * { lap, fromTick, toTick, shift } in loop positions; unwrapped = tick + shift.
+ */
+export function scheduleSegments(from, to, loopStart, loopEnd) {
+  const length = loopEnd - loopStart;
+  if (!(length > 0)) throw new Error("loop end must follow loop start");
+  const segments = [];
+  let cursor = from;
+  while (cursor < to) {
+    const lap = loopLap(cursor, loopStart, loopEnd);
+    const shift = lap * length;
+    const lapEnd = loopEnd + shift;
+    const end = Math.min(to, lapEnd);
+    segments.push({ lap, fromTick: cursor - shift, toTick: end - shift, shift });
+    cursor = end;
+  }
+  return segments;
+}
+
+/** Maps AudioContext time to unwrapped ticks at a constant tempo. */
+export class TransportClock {
+  constructor(ppq, tempoUs) {
+    this.spt = secondsPerTick(tempoUs, ppq);
+    this.startTime = 0;
+    this.startTick = 0;
+  }
+
+  start(time, tick) {
+    this.startTime = time;
+    this.startTick = tick;
+  }
+
+  unwrappedAt(time) {
+    return this.startTick + (time - this.startTime) / this.spt;
+  }
+
+  timeAt(unwrapped) {
+    return this.startTime + (unwrapped - this.startTick) * this.spt;
+  }
+}
+
+function lowerBound(values, target) {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (values[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function defaultIds() {
+  let count = 0;
+  const stamp = Date.now().toString(36);
+  return () => {
+    count += 1;
+    return `rec-${stamp}-${count}`;
+  };
+}
+
+/** The live engine. See the module comment for the tick model. */
+export class MusicLabAudioEngine {
+  constructor(options = {}) {
+    const env = options.env ?? globalThis;
+    this.env = env;
+    this.fetch = options.fetch ?? (typeof env.fetch === "function" ? env.fetch.bind(env) : null);
+    this.baseUrl = options.baseUrl ?? "";
+    this.workletUrl = options.workletUrl ?? new URL("./dsp_worklet.js", import.meta.url).href;
+    this.createContext =
+      options.createContext ??
+      (() => new (env.AudioContext || env.webkitAudioContext)({ latencyHint: "interactive" }));
+    this.createWorkletNode =
+      options.createWorkletNode ??
+      ((ctx) =>
+        new env.AudioWorkletNode(ctx, PROCESSOR_NAME, {
+          numberOfInputs: 0,
+          numberOfOutputs: 2,
+          outputChannelCount: [2, 2],
+        }));
+    this.createSynth = options.createSynth ?? ((ctx) => new SynthVoices(ctx));
+    this.timers = options.timers ?? {
+      setInterval: (fn, ms) => env.setInterval(fn, ms),
+      clearInterval: (id) => env.clearInterval(id),
+    };
+    this.performanceNow = options.performanceNow ?? (() => env.performance.now());
+    this.seedFactory = options.seedFactory ?? (() => Math.floor(Math.random() * 4294967296) >>> 0);
+    this.idFactory = options.idFactory ?? defaultIds();
+    this.lookahead = options.lookaheadSec ?? DEFAULT_LOOKAHEAD_SEC;
+    this.tickMs = options.tickMs ?? DEFAULT_TICK_MS;
+    this.persist = options.persist ?? true;
+    this.capabilities = options.capabilities ?? detectCapabilities(env);
+
+    this.listeners = new Map();
+    this.spec = null;
+    this.fx = null;
+    this.session = null;
+    this.ctx = null;
+    this.synth = null;
+    this.worklet = null;
+    this.midi = null;
+    this.internalAudio = true;
+    this.midiOut = false;
+    this.latchMode = false;
+    this.recordArmed = false;
+    this.scope = "group";
+    this.scopeTrack = null;
+    this.playing = false;
+    this.holds = new Map();
+    this.released = [];
+    this.holdCount = 0;
+    this.cache = new Map();
+    this.postedLaps = new Map();
+    this.stemMeters = null;
+    this.timer = null;
+    this.synthCursor = 0;
+    this.midiCursor = 0;
+    this.pending = Promise.resolve();
+  }
+
+  // Events.
+
+  /** Subscribe to "loaded", "state", "pads", "playhead", "meter", "span-recorded", "persisted" or "error". */
+  on(type, listener) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(listener);
+    return () => this.listeners.get(type)?.delete(listener);
+  }
+
+  emit(type, detail) {
+    for (const listener of this.listeners.get(type) ?? []) {
+      try {
+        listener(detail);
+      } catch (error) {
+        if (type !== "error") this.emit("error", { message: String(error?.message ?? error), source: type });
+      }
+    }
+  }
+
+  state() {
+    return {
+      loaded: Boolean(this.session),
+      audio: this.ctx ? this.ctx.state ?? "running" : "off",
+      stems: Boolean(this.worklet),
+      playing: this.playing,
+      internalAudio: this.internalAudio,
+      midiOut: this.midiOut,
+      latchMode: this.latchMode,
+      recordArmed: this.recordArmed,
+      scope: this.scope,
+      scopeTrack: this.scopeTrack,
+      loop: this.loop ? { ...this.loop } : null,
+      capabilities: this.capabilities,
+      stateDigest: this.stateDigest ?? null,
+    };
+  }
+
+  emitState() {
+    this.emit("state", this.state());
+  }
+
+  // Session.
+
+  async getJson(path, init) {
+    if (!this.fetch) throw new Error("fetch is not available");
+    const response = await this.fetch(`${this.baseUrl}${path}`, init);
+    const body = await response.json();
+    if (!response.ok) {
+      const error = new Error(body?.error ?? `HTTP ${response.status}`);
+      error.status = response.status;
+      error.body = body;
+      throw error;
+    }
+    return body;
+  }
+
+  /** Load /api/spec and /api/session. Decodes stems too when audio has started. */
+  async load() {
+    const [spec, session] = await Promise.all([this.getJson("/api/spec"), this.getJson("/api/session")]);
+    this.setSession(spec, session);
+    if (this.ctx && this.worklet) await this.loadStems();
+    return session;
+  }
+
+  /** Use a spec and session manifest directly (tests, or a UI with its own fetch). */
+  setSession(spec, session) {
+    this.spec = spec;
+    this.fx = createPunchFxEngine(spec);
+    this.effects = this.fx.effects;
+    this.session = session;
+    this.ppq = session.ppq;
+    this.tempoUs = session.tempo_us;
+    this.notes = session.notes ?? [];
+    this.persistedSpans = session.fx_spans ?? [];
+    this.trackGroups = { ...(session.track_groups ?? {}) };
+    this.stemGroups = { ...(session.stem_groups ?? {}) };
+    this.stateDigest = session.state_digest ?? null;
+    const [numerator, denominator] = session.time_signature ?? [4, 4];
+    const bar = Math.max(1, Math.floor((this.ppq * 4 * numerator) / denominator));
+    const total = Math.max(bar, Math.ceil((session.total_ticks ?? 0) / bar) * bar);
+    this.barTicks = bar;
+    this.loop = { start: 0, end: total };
+    this.clock = new TransportClock(this.ppq, this.tempoUs);
+    if (this.ctx) this.timing = new Timing(this.ppq, this.tempoUs, this.ctx.sampleRate);
+    this.cache.clear();
+    this.postedLaps.clear();
+    this.postConfig();
+    this.emit("loaded", { session });
+    this.emitState();
+  }
+
+  groupOf(track, channel = 0) {
+    if (track in this.trackGroups) return this.trackGroups[track];
+    return this.fx.defaultTrackGroup(track, [channel]);
+  }
+
+  setTrackGroups(groups) {
+    this.trackGroups = { ...this.trackGroups, ...groups };
+    this.cache.clear();
+    this.refreshLive();
+  }
+
+  setStemGroups(groups) {
+    this.stemGroups = { ...this.stemGroups, ...groups };
+    this.worklet?.port.postMessage({ type: "groups", stem_groups: this.stemGroups });
+  }
+
+  // Audio.
+
+  /**
+   * Create the AudioContext, synth and stem worklet. Call it from a user
+   * gesture. Never throws for missing features: check capabilities.banner.
+   */
+  async startAudio() {
+    if (this.ctx) {
+      await this.ctx.resume?.();
+      this.emitState();
+      return this.state();
+    }
+    if (!this.capabilities.canPlay) {
+      this.emit("error", { message: this.capabilities.banner, source: "capabilities" });
+      this.emitState();
+      return this.state();
+    }
+    this.ctx = this.createContext();
+    this.timing = new Timing(this.ppq ?? 480, this.tempoUs ?? 500000, this.ctx.sampleRate);
+    this.synth = this.createSynth(this.ctx);
+    if (this.capabilities.audioWorklet) {
+      try {
+        await this.ctx.audioWorklet.addModule(this.workletUrl);
+        this.worklet = this.createWorkletNode(this.ctx);
+        this.worklet.connect(this.synth.busInput("percussion"), 0);
+        this.worklet.connect(this.synth.busInput("melodic"), 1);
+        this.worklet.port.onmessage = (event) => this.onWorkletMessage(event.data);
+        this.postConfig();
+        if (this.session) await this.loadStems();
+      } catch (error) {
+        this.worklet = null;
+        this.capabilities = {
+          ...this.capabilities,
+          canPlayStems: false,
+          warnings: [...this.capabilities.warnings, "worklet-failed"],
+          banner: `The stem audio worklet did not load (${error?.message ?? error}). MIDI tracks still play.`,
+        };
+        this.emit("error", { message: this.capabilities.banner, source: "worklet" });
+      }
+    }
+    await this.ctx.resume?.();
+    this.emitState();
+    return this.state();
+  }
+
+  postConfig() {
+    if (!this.worklet || !this.spec) return;
+    this.worklet.port.postMessage({ type: "config", effects: this.spec.effects, ppq: this.ppq, tempo_us: this.tempoUs });
+    this.worklet.port.postMessage({ type: "spans", lap: null, spans: this.persistedSpans });
+  }
+
+  /**
+   * Fetch and decode every stem, then hand the PCM to the worklet. A stem
+   * that fails is reported with an "error" event and skipped.
+   */
+  async loadStems() {
+    if (!this.worklet || !this.session) return [];
+    const stems = [];
+    const transfer = [];
+    for (const stem of this.session.stems ?? []) {
+      try {
+        const response = await this.fetch(`${this.baseUrl}${stem.url ?? `/api/stems/${encodeURIComponent(stem.stem_id)}`}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const { left, right } = await this.decodeStem(await response.arrayBuffer());
+        stems.push({ stem_id: stem.stem_id, name: stem.name, group: this.stemGroups[stem.stem_id] ?? stem.group, left, right });
+        transfer.push(left.buffer, right.buffer);
+      } catch (error) {
+        this.emit("error", { message: `Stem ${stem.name} did not load: ${error?.message ?? error}`, source: "stems", stem_id: stem.stem_id });
+      }
+    }
+    this.worklet.port.postMessage({ type: "stems", stems }, transfer);
+    this.postedLaps.clear();
+    return stems.map((s) => s.stem_id);
+  }
+
+  /** Decode WAV like the offline renderer; fall back to the browser decoder. */
+  async decodeStem(arrayBuffer) {
+    const rate = this.ctx.sampleRate;
+    try {
+      const { left, right } = decodeWavStereo(arrayBuffer, rate);
+      return { left, right };
+    } catch (error) {
+      const audio = await this.ctx.decodeAudioData(arrayBuffer);
+      const left = new Float32Array(audio.getChannelData(0));
+      const right = new Float32Array(audio.numberOfChannels > 1 ? audio.getChannelData(1) : audio.getChannelData(0));
+      return { left, right };
+    }
+  }
+
+  onWorkletMessage(message) {
+    if (message?.type === "meter") {
+      this.stemMeters = message.buses;
+      this.emit("meter", { stems: message.buses, buses: this.synth?.meters() ?? null, tick: message.tick });
+    } else if (message?.type === "error") {
+      this.emit("error", { message: message.message, source: "worklet" });
+    }
+  }
+
+  setInternalAudio(enabled) {
+    this.internalAudio = Boolean(enabled);
+    if (!this.internalAudio) this.synth?.allNotesOff();
+    else if (this.playing) this.synthCursor = this.clock.unwrappedAt(this.now());
+    this.emitState();
+  }
+
+  setMidiOut(enabled) {
+    this.midiOut = Boolean(enabled);
+    if (!this.midiOut) this.midi?.allNotesOff();
+    else if (this.playing) this.midiCursor = this.clock.unwrappedAt(this.now());
+    this.emitState();
+  }
+
+  /** Use a WebMidiBridge for pad input and MIDI Out. */
+  attachMidi(bridge) {
+    this.midi = bridge;
+    bridge.onPadPress = (effectId) => this.pressPad(effectId);
+    bridge.onPadRelease = (effectId) => this.releasePad(effectId);
+    return bridge;
+  }
+
+  /** Create, connect and attach a WebMidiBridge. Resolves to its state; never throws. */
+  async connectMidi(options = {}) {
+    if (!this.spec) throw new Error("load a session first");
+    const bridge = this.attachMidi(new WebMidiBridge({ spec: this.spec, ...options }));
+    const result = await bridge.connect();
+    this.emitState();
+    return result;
+  }
+
+  // Transport.
+
+  now() {
+    return this.ctx ? this.ctx.currentTime : this.performanceNow() / 1000;
+  }
+
+  midiTimestamp(time) {
+    return this.performanceNow() + (time - this.now()) * 1000;
+  }
+
+  setLoop(start, end) {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
+      throw new Error("loop needs integer ticks with end after start");
+    }
+    const wasPlaying = this.playing;
+    const position = wasPlaying ? Math.floor(this.positionAt(this.now())) : start;
+    if (wasPlaying) this.stop();
+    this.loop = { start, end };
+    this.postedLaps.clear();
+    if (wasPlaying) this.play({ fromTick: position >= start && position < end ? position : start });
+    this.emitState();
+  }
+
+  positionAt(time) {
+    return loopPosition(this.clock.unwrappedAt(time), this.loop.start, this.loop.end);
+  }
+
+  play({ fromTick } = {}) {
+    if (!this.fx) throw new Error("load a session first");
+    if (this.playing) return;
+    const startTime = this.now() + START_DELAY_SEC;
+    const tick = Number.isInteger(fromTick) ? fromTick : this.loop.start;
+    const startTick = Math.min(this.loop.end - 1, Math.max(this.loop.start, tick));
+    this.clock.start(startTime, startTick);
+    this.synthCursor = startTick;
+    this.midiCursor = startTick;
+    this.playing = true;
+    this.released = [];
+    for (const hold of this.holds.values()) hold.pressTick = startTick;
+    this.postedLaps.clear();
+    this.worklet?.port.postMessage({
+      type: "transport",
+      playing: true,
+      start_frame: Math.round(startTime * this.ctx.sampleRate),
+      start_tick: startTick,
+      loop_start_tick: this.loop.start,
+      loop_end_tick: this.loop.end,
+    });
+    this.timer = this.timers.setInterval(() => this.pump(), this.tickMs);
+    this.pump();
+    this.emitState();
+  }
+
+  stop() {
+    if (!this.playing) return;
+    const now = this.now();
+    const tick = this.clock.unwrappedAt(now);
+    for (const hold of this.holds.values()) {
+      if (this.recordArmed && hold.pressTick !== null) this.recordHold(hold, tick);
+      hold.pressTick = null;
+    }
+    this.playing = false;
+    this.released = [];
+    this.timers.clearInterval(this.timer);
+    this.timer = null;
+    this.synth?.allNotesOff();
+    this.midi?.allNotesOff();
+    this.worklet?.port.postMessage({ type: "transport", playing: false, start_frame: 0, start_tick: 0, loop_start_tick: this.loop.start, loop_end_tick: this.loop.end });
+    this.emit("playhead", { tick: loopPosition(tick, this.loop.start, this.loop.end), playing: false });
+    this.emitState();
+  }
+
+  /** Stop every sound now without stopping the transport. */
+  panic() {
+    this.synth?.allNotesOff();
+    this.midi?.allNotesOff();
+  }
+
+  // Pads.
+
+  setLatchMode(enabled) {
+    this.latchMode = Boolean(enabled);
+    if (!this.latchMode) for (const effectId of [...this.holds.keys()]) this.endHold(effectId);
+    this.emitState();
+  }
+
+  setRecordArmed(armed) {
+    this.recordArmed = Boolean(armed);
+    this.emitState();
+  }
+
+  /** Default scope for new holds: "group", or "track" with a track or stem name. */
+  setScope(scope, track = null) {
+    if (scope !== "group" && scope !== "track") throw new Error("scope is group or track");
+    if (scope === "track" && !track) throw new Error("single-track scope needs a track");
+    this.scope = scope;
+    this.scopeTrack = scope === "track" ? track : null;
+    this.emitState();
+  }
+
+  activePads() {
+    return [...this.holds.values()].map((hold) => ({
+      effectId: hold.effectId,
+      group: hold.group,
+      scope: hold.scope,
+      track: hold.track,
+      seed: hold.seed,
+      latched: this.latchMode,
+    }));
+  }
+
+  /**
+   * Press a pad. In latch mode a second press releases it. options:
+   * { scope, track, seed } override the engine scope and the random seed.
+   */
+  pressPad(effectId, options = {}) {
+    if (!this.fx) throw new Error("load a session first");
+    const effect = this.effects.get(effectId);
+    if (!effect) throw new Error(`unknown effect ${effectId}`);
+    if (this.holds.has(effectId)) {
+      if (this.latchMode) this.endHold(effectId);
+      return this.holds.get(effectId) ?? null;
+    }
+    const scope = options.scope ?? this.scope;
+    const track = scope === "track" ? options.track ?? this.scopeTrack : null;
+    if (scope === "track" && !track) throw new Error("single-track scope needs a track");
+    this.holdCount += 1;
+    const hold = {
+      fxId: String(this.holdCount),
+      effectId,
+      group: effect.group,
+      scope,
+      track,
+      seed: (options.seed ?? this.seedFactory()) >>> 0,
+      pressTick: this.playing ? this.clock.unwrappedAt(this.now()) : null,
+      releaseTick: null,
+    };
+    this.holds.set(effectId, hold);
+    this.padsChanged(hold, "press");
+    return hold;
+  }
+
+  /** Release a pad. Ignored in latch mode unless force is set. */
+  releasePad(effectId, { force = false } = {}) {
+    if (this.latchMode && !force) return false;
+    return this.endHold(effectId);
+  }
+
+  endHold(effectId) {
+    const hold = this.holds.get(effectId);
+    if (!hold) return false;
+    this.holds.delete(effectId);
+    if (this.playing && hold.pressTick !== null) {
+      hold.releaseTick = this.clock.unwrappedAt(this.now());
+      this.released.push(hold);
+      if (this.recordArmed) this.recordHold(hold, hold.releaseTick);
+    }
+    this.padsChanged(hold, "release");
+    return true;
+  }
+
+  padsChanged(hold, kind) {
+    this.emit("pads", { kind, effectId: hold.effectId, active: this.activePads() });
+    if (!this.playing) return;
+    const now = this.now();
+    const effect = this.effects.get(hold.effectId);
+    if (kind === "press" && effect.stage === "mute") {
+      // Mute wins at once: choke sounding target voices and MIDI notes.
+      if (this.internalAudio) this.synth?.chokeWhere({ group: hold.group, track: hold.track }, now);
+      if (this.midiOut && this.midi) this.midi.allNotesOff(this.channelsFor(hold), this.midiTimestamp(now));
+    }
+    this.refreshLive();
+  }
+
+  /** Re-evaluate upcoming events and stem spans after a live change. */
+  refreshLive() {
+    if (!this.playing) return;
+    const now = this.now();
+    const tick = this.clock.unwrappedAt(now);
+    if (this.synth && this.internalAudio) {
+      this.synth.cancelAfter(now);
+      this.synthCursor = Math.min(this.synthCursor, Math.max(tick, this.clock.startTick));
+    }
+    this.postedLaps.clear();
+    this.pump();
+  }
+
+  channelsFor(hold) {
+    const channels = new Set();
+    for (const note of this.notes) {
+      if (this.groupOf(note.track, note.channel) !== hold.group) continue;
+      if (hold.scope === "track" && note.track !== hold.track) continue;
+      channels.add(note.channel);
+    }
+    if (hold.group === "percussion") channels.add(this.spec.track_groups.generated_percussion_channel_index);
+    return [...channels].sort((a, b) => a - b);
+  }
+
+  /** The span list for one lap: persisted spans plus each hold's part of it. */
+  spansForLap(lap) {
+    const length = this.loop.end - this.loop.start;
+    const lapStart = this.loop.start + lap * length;
+    const lapEnd = lapStart + length;
+    const live = [];
+    for (const hold of [...this.released, ...this.holds.values()]) {
+      if (hold.pressTick === null) continue;
+      const from = Math.max(hold.pressTick, lapStart);
+      const to = hold.releaseTick === null ? lapEnd : Math.min(hold.releaseTick, lapEnd);
+      if (!(to > from)) continue;
+      const startTick = Math.floor(from) - lap * length;
+      const endTick = Math.min(this.loop.end, Math.floor(to) - lap * length);
+      live.push({ ...hold, startTick: Math.max(this.loop.start, startTick), endTick });
+    }
+    return mergeLiveSpans(this.persistedSpans, live);
+  }
+
+  performanceForLap(lap) {
+    const spans = this.spansForLap(lap);
+    const key = canonicalJson(spans);
+    let entry = this.cache.get(key);
+    if (!entry) {
+      const perf = this.fx.evaluate(this.notes, spans, this.trackGroups, this.ppq, { digest: false });
+      entry = {
+        spans,
+        perf,
+        noteTicks: perf.notes.map((n) => n.start_tick),
+        controlTicks: perf.controls.map((c) => c.tick),
+      };
+      if (this.cache.size >= CACHE_LIMIT) this.cache.delete(this.cache.keys().next().value);
+      this.cache.set(key, entry);
+    }
+    return entry;
+  }
+
+  // Scheduling.
+
+  pump() {
+    if (!this.playing) return;
+    const now = this.now();
+    const horizon = this.clock.unwrappedAt(now + this.lookahead);
+    this.syncWorkletLaps(now);
+    if (this.internalAudio && this.synth) this.synthCursor = this.scheduleRange(this.synthCursor, horizon, "synth");
+    if (this.midiOut && this.midi) this.midiCursor = this.scheduleRange(this.midiCursor, horizon, "midi");
+    const done = Math.min(
+      this.internalAudio && this.synth ? this.synthCursor : Infinity,
+      this.midiOut && this.midi ? this.midiCursor : Infinity,
+      this.clock.unwrappedAt(now),
+    );
+    this.released = this.released.filter((hold) => hold.releaseTick > done);
+    const tick = this.clock.unwrappedAt(now);
+    this.emit("playhead", {
+      tick: loopPosition(Math.max(tick, this.clock.startTick), this.loop.start, this.loop.end),
+      lap: loopLap(Math.max(tick, this.clock.startTick), this.loop.start, this.loop.end),
+      playing: true,
+    });
+  }
+
+  /** Schedule every event in the unwrapped range [from, to); returns the new cursor. */
+  scheduleRange(from, to, target) {
+    if (!(to > from)) return from;
+    for (const segment of scheduleSegments(from, to, this.loop.start, this.loop.end)) {
+      const entry = this.performanceForLap(segment.lap);
+      const { perf } = entry;
+      for (let i = lowerBound(entry.noteTicks, segment.fromTick); i < perf.notes.length; i += 1) {
+        const note = perf.notes[i];
+        if (note.start_tick >= segment.toTick) break;
+        this.dispatchNote(note, this.clock.timeAt(note.start_tick + segment.shift), entry.spans, target);
+      }
+      for (let i = lowerBound(entry.controlTicks, segment.fromTick); i < perf.controls.length; i += 1) {
+        const control = perf.controls[i];
+        if (control.tick >= segment.toTick) break;
+        this.dispatchControl(control, this.clock.timeAt(control.tick + segment.shift), target);
+      }
+    }
+    return to;
+  }
+
+  dispatchNote(note, time, spans, target) {
+    const duration = note.duration_tick * this.clock.spt;
+    if (target === "midi") {
+      this.midi.sendNoteOn(note.channel, note.pitch, note.velocity, this.midiTimestamp(time));
+      this.midi.sendNoteOff(note.channel, note.pitch, this.midiTimestamp(time + duration));
+      return;
+    }
+    const group = this.groupOf(note.track, note.channel);
+    let cutSeconds = Infinity;
+    if (note.channel === 9 || group === "percussion") {
+      const shot = this.synth.shot?.(note.pitch);
+      if (shot && this.timing) {
+        const cut = drumCutSamples(note, group, spans, this.timing, this.effects, shot.length);
+        cutSeconds = cut / this.timing.sampleRate;
+      }
+    }
+    this.synth.scheduleNote(note, time, duration, group, { cutSeconds });
+  }
+
+  dispatchControl(control, time, target) {
+    if (target === "midi") {
+      const stamp = this.midiTimestamp(time);
+      if (control.kind === "pitch_bend") this.midi.sendPitchBend(control.channel, control.value, stamp);
+      else this.midi.sendControlChange(control.channel, control.controller, control.value, stamp);
+      return;
+    }
+    this.synth.scheduleControl(control, time, this.groupOf(control.track, control.channel));
+  }
+
+  /** Post the span lists of the current and next lap to the stem worklet. */
+  syncWorkletLaps(now) {
+    if (!this.worklet || !this.playing) return;
+    const lap = loopLap(Math.max(this.clock.unwrappedAt(now), this.clock.startTick), this.loop.start, this.loop.end);
+    for (const l of [lap, lap + 1]) {
+      const spans = this.spansForLap(l);
+      const key = canonicalJson(spans);
+      if (this.postedLaps.get(l) === key) continue;
+      this.worklet.port.postMessage({ type: "spans", lap: l, spans });
+      this.postedLaps.set(l, key);
+    }
+    for (const l of [...this.postedLaps.keys()]) if (l < lap - 1) this.postedLaps.delete(l);
+  }
+
+  // Recording.
+
+  /** Turn a finished hold into add_fx_span ops, apply them locally and persist them. */
+  recordHold(hold, releaseTick) {
+    const start = Math.floor(hold.pressTick);
+    const end = Math.floor(releaseTick);
+    const { start: loopStart, end: loopEnd } = this.loop;
+    const pieces = splitLoopHold(
+      Math.floor(loopPosition(start, loopStart, loopEnd)),
+      Math.floor(loopPosition(end, loopStart, loopEnd)),
+      end - start,
+      loopStart,
+      loopEnd,
+    );
+    if (!pieces.length) return null;
+    const spans = pieces.map(([startTick, endTick]) =>
+      this.fx.makeSpan({
+        fx_id: this.idFactory(),
+        effect: hold.effectId,
+        group: hold.group,
+        scope: hold.scope,
+        track: hold.scope === "track" ? hold.track : undefined,
+        start_tick: startTick,
+        end_tick: endTick,
+        seed: hold.seed,
+      }),
+    );
+    const ops = spans.map((span) => ({ op: "add_fx_span", fx_span: { ...span } }));
+    this.persistedSpans = [...this.persistedSpans, ...spans];
+    this.cache.clear();
+    this.worklet?.port.postMessage({ type: "spans", lap: null, spans: this.persistedSpans });
+    this.emit("span-recorded", { ops, spans });
+    if (this.persist && this.fetch) this.pending = this.pending.then(() => this.persistOps(ops, spans));
+    return ops;
+  }
+
+  async persistOps(ops, spans = []) {
+    try {
+      const body = { ops };
+      if (this.stateDigest) body.expected_digest = this.stateDigest;
+      const state = await this.getJson("/api/ops", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      this.persistedSpans = state.fx_spans;
+      this.notes = state.notes;
+      this.stateDigest = state.state_digest;
+      this.cache.clear();
+      this.worklet?.port.postMessage({ type: "spans", lap: null, spans: this.persistedSpans });
+      this.emit("persisted", { ops, state });
+      this.emitState();
+      return state;
+    } catch (error) {
+      const ids = new Set(spans.map((span) => span.fx_id));
+      this.persistedSpans = this.persistedSpans.filter((span) => !ids.has(span.fx_id));
+      this.cache.clear();
+      this.emit("error", { message: `Recording was not saved: ${error?.message ?? error}`, source: "persist", ops });
+      return null;
+    }
+  }
+
+  /** Stop playback and release audio. */
+  async close() {
+    this.stop();
+    this.synth?.disconnect?.();
+    this.worklet?.disconnect?.();
+    await this.ctx?.close?.();
+    this.ctx = null;
+    this.synth = null;
+    this.worklet = null;
+  }
+}

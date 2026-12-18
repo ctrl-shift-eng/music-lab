@@ -1,12 +1,14 @@
 import http.client
 import json
 import os
+import re
 import threading
+import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from music_lab.server import MAX_BODY_BYTES, make_server
+from music_lab.server import MAX_BODY_BYTES, WEB_ROOT, make_server
 from music_lab.session import LocalSession, create_demo_session
 
 from synthetic_wav import wav_bytes
@@ -152,6 +154,30 @@ class ServerTests(unittest.TestCase):
         for path in ("/../session.py", "/%2e%2e/server.py", "/missing.js", "/..%2f..%2fREADME.md", "/.hidden", "/a%00b"):
             with self.subTest(path=path):
                 self.json("GET", path, status=404)
+
+    def test_web_audio_modules_are_javascript(self):
+        modules = sorted(path.name for path in (WEB_ROOT / "js").iterdir() if path.suffix in (".js", ".mjs"))
+        self.assertIn("punch_fx_engine.mjs", modules)
+        self.assertIn("dsp_worklet.js", modules)
+        for name in modules:
+            with self.subTest(module=name):
+                response, payload = self.request("GET", f"/js/{name}")
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Type"), "text/javascript; charset=utf-8")
+                self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(payload, (WEB_ROOT / "js" / name).read_bytes())
+                # Zero-build: every relative import names a sibling module.
+                for target in re.findall(rb'from "\./([\w.]+)"', payload):
+                    self.assertTrue((WEB_ROOT / "js" / target.decode()).is_file(), target)
+        for path in ("/js/", "/js/../../server.py", "/js/%2e%2e/index.html", "/js/.hidden.mjs", "/js/missing.mjs"):
+            with self.subTest(path=path):
+                self.json("GET", path, status=404)
+
+    def test_package_data_ships_the_web_modules(self):
+        with open(Path(__file__).resolve().parents[1] / "pyproject.toml", "rb") as handle:
+            package_data = tomllib.load(handle)["tool"]["setuptools"]["package-data"]["music_lab"]
+        self.assertIn("web/*", package_data)
+        self.assertIn("web/js/*", package_data)
 
     def test_errors_are_json(self):
         self.json("GET", "/api/nope", status=404)

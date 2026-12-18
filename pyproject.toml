@@ -18,4 +18,4 @@ music-lab = "music_lab.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-music_lab = ["data/*.json", "web/*"]
+music_lab = ["data/*.json", "web/*", "web/js/*"]
