@@ -106,8 +106,10 @@ function portsOf(collection) {
 
 export class WebMidiBridge {
   /**
-   * options: { spec, requestMIDIAccess, onPadPress, onPadRelease, onPortsChange }.
-   * requestMIDIAccess defaults to navigator.requestMIDIAccess when present.
+   * options: { spec, requestMIDIAccess, onPadPress, onPadRelease, onPortsChange,
+   * onOutputChange }. requestMIDIAccess defaults to
+   * navigator.requestMIDIAccess when present. onOutputChange(id) runs when
+   * selectOutput replaces or clears the output.
    */
   constructor({
     spec,
@@ -115,6 +117,7 @@ export class WebMidiBridge {
     onPadPress = () => {},
     onPadRelease = () => {},
     onPortsChange = () => {},
+    onOutputChange = () => {},
     now = () => globalThis.performance?.now?.() ?? Date.now(),
   } = {}) {
     if (!spec) throw new Error("WebMidiBridge needs the Punch-in FX spec");
@@ -126,6 +129,7 @@ export class WebMidiBridge {
     this.onPadPress = onPadPress;
     this.onPadRelease = onPadRelease;
     this.onPortsChange = onPortsChange;
+    this.onOutputChange = onOutputChange;
     this.access = null;
     this.status = this.requestAccess ? "idle" : "unsupported";
     this.reason = this.requestAccess ? null : "Web MIDI is not available in this browser.";
@@ -228,15 +232,18 @@ export class WebMidiBridge {
   }
 
   selectOutput(id) {
+    const previous = this.outputId;
     if (id === null) {
       this.allNotesOff();
       this.outputId = null;
+      if (previous !== null) this.onOutputChange(null);
       return true;
     }
     const found = portsOf(this.access?.outputs).some((port) => port.id === id);
     if (found) {
-      if (this.outputId && this.outputId !== id) this.allNotesOff();
+      if (previous && previous !== id) this.allNotesOff();
       this.outputId = id;
+      if (previous !== id) this.onOutputChange(id);
     }
     return found;
   }

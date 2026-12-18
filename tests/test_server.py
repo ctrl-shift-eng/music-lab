@@ -459,6 +459,22 @@ class HostOriginAndHeadTests(unittest.TestCase):
         self.assertEqual((response.status, json.loads(payload)), (403, {"error": "origin not allowed"}))
         self.assertEqual(self.request(server, "POST", "/api/ops", origin=f"http://localhost:{server.port}", body=op)[0].status, 400)
 
+    def test_portless_allow_host_keeps_explicit_ports_on_the_same_host(self):
+        """Round 4 C34: a bare --allow-host never drops a port another entry names."""
+        for allowed in (["localhost", "localhost:443"], ["localhost:443", "localhost"]):
+            with self.subTest(allowed=allowed):
+                server = self.start(allowed_hosts=allowed)
+                self.assertTrue(server.origin_allowed("https://localhost"))
+                self.assertTrue(server.origin_allowed("https://localhost:443"))
+                self.assertTrue(server.origin_allowed(f"http://localhost:{server.port}"))
+                self.assertFalse(server.origin_allowed("http://localhost"))
+        for allowed in (["proxy.example", "proxy.example:8443"], ["proxy.example:8443", "proxy.example"]):
+            with self.subTest(allowed=allowed):
+                server = self.start(allowed_hosts=allowed)
+                for origin in ("https://proxy.example", "http://proxy.example", "https://proxy.example:8443"):
+                    self.assertTrue(server.origin_allowed(origin), origin)
+                self.assertFalse(server.origin_allowed("https://proxy.example:9443"))
+
     def test_wildcard_bind_prints_a_reachable_url(self):
         """C28: 0.0.0.0 and :: print a loopback URL that passes the Host check."""
         server = self.start("0.0.0.0")

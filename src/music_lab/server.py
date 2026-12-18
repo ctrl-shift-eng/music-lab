@@ -20,6 +20,7 @@ import socket
 import sys
 import threading
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -133,16 +134,32 @@ def _host_port(text: str) -> tuple[str, int | None]:
     return _normal_host(name), port
 
 
-def allowed_origin_ports(extra: Iterable[str] = ()) -> dict[str, frozenset[int] | None]:
-    """Per --allow-host name, the Origin ports it accepts; None means any standard port."""
-    ports: dict[str, set[int] | None] = {}
+@dataclass(frozen=True)
+class OriginRule:
+    """The Origin ports one --allow-host name accepts.
+
+    allow_standard is set by a portless entry: the standard ports (80, 443)
+    and this server's port. ports are the ports entries name explicitly.
+    A portless entry never drops a port another entry names.
+    """
+
+    allow_standard: bool = False
+    ports: frozenset[int] = frozenset()
+
+
+def allowed_origin_ports(extra: Iterable[str] = ()) -> dict[str, OriginRule]:
+    """Per --allow-host name, the Origin ports it accepts."""
+    standard: dict[str, bool] = {}
+    ports: dict[str, set[int]] = {}
     for host in extra:
         name, port = _host_port(host)
+        standard.setdefault(name, False)
+        ports.setdefault(name, set())
         if port is None:
-            ports[name] = None
-        elif ports.get(name, set()) is not None:
-            ports.setdefault(name, set()).add(port)  # type: ignore[union-attr]
-    return {name: None if value is None else frozenset(value) for name, value in ports.items()}
+            standard[name] = True
+        else:
+            ports[name].add(port)
+    return {name: OriginRule(standard[name], frozenset(ports[name])) for name in standard}
 
 
 def allowed_host_names(bind_host: str, extra: Iterable[str] = ()) -> frozenset[str]:
@@ -225,17 +242,14 @@ class MusicLabServer(ThreadingHTTPServer):
         host = _normal_host(name)
         if port is None:
             port = 443 if parts.scheme == "https" else 80
-        ports = self.origin_ports.get(host)
+        rule = self.origin_ports.get(host, OriginRule())
         if host in self.local_hosts:
             # A loopback or bind name keeps this server's port: a portless
             # --allow-host localhost never opens port 80 or 443 to it.
-            return port == self.port or (ports is not None and port in ports)
-        if host in self.origin_ports:
-            if ports is None and port in (80, 443, self.port):
-                return True
-            if ports is not None and port in ports:
-                return True
-        return False
+            return port == self.port or port in rule.ports
+        if rule.allow_standard and port in (80, 443, self.port):
+            return True
+        return port in rule.ports
 
 
 class MusicLabHandler(BaseHTTPRequestHandler):

@@ -278,8 +278,9 @@ export class MusicLabAudioEngine {
     this.timer = null;
     this.synthCursor = 0;
     this.midiCursor = 0;
-    // MIDI channels this engine has sent to: control resets reach them even
-    // when the current lap no longer uses them.
+    // MIDI channels this engine has sent to since the output was last reset
+    // (stop, MIDI Out off, a new session or output): control resets reach
+    // them even when the current lap no longer uses them.
     this.usedMidiChannels = new Set();
     this.pending = Promise.resolve();
   }
@@ -375,6 +376,7 @@ export class MusicLabAudioEngine {
     if (this.ctx) this.timing = new Timing(this.ppq, this.tempoUs, this.ctx.sampleRate);
     this.cache.clear();
     this.postedLaps.clear();
+    this.usedMidiChannels.clear();
     this.postConfig();
     this.emit("loaded", { session });
     this.emitState();
@@ -522,8 +524,10 @@ export class MusicLabAudioEngine {
 
   setMidiOut(enabled) {
     this.midiOut = Boolean(enabled);
-    if (!this.midiOut) this.midi?.allNotesOff();
-    else if (this.playing && this.midi) {
+    if (!this.midiOut) {
+      this.midi?.allNotesOff();
+      this.usedMidiChannels.clear();
+    } else if (this.playing && this.midi) {
       this.midiCursor = this.currentTick();
       this.applyControlState(this.midiCursor, this.now(), "midi");
     }
@@ -535,6 +539,8 @@ export class MusicLabAudioEngine {
     this.midi = bridge;
     bridge.onPadPress = (effectId) => this.pressPad(effectId);
     bridge.onPadRelease = (effectId) => this.releasePad(effectId);
+    // A new output starts with nothing this engine has sent to.
+    bridge.onOutputChange = () => this.usedMidiChannels.clear();
     return bridge;
   }
 
@@ -626,6 +632,7 @@ export class MusicLabAudioEngine {
     this.timer = null;
     this.synth?.allNotesOff();
     this.midi?.allNotesOff();
+    this.usedMidiChannels.clear();
     this.worklet?.port.postMessage({ type: "transport", playing: false, start_frame: 0, start_tick: 0, loop_start_tick: this.loop.start, loop_end_tick: this.loop.end });
     this.emit("playhead", { tick: loopPosition(tick, this.loop.start, this.loop.end), playing: false });
     this.emitState();
@@ -738,7 +745,8 @@ export class MusicLabAudioEngine {
           this.synth.chokeWhere({ group: hold.group, track }, now);
         }
       }
-      const channels = this.channelsFor(hold);
+      const entry = this.performanceForLap(loopLap(this.currentTick(now), this.loop.start, this.loop.end));
+      const channels = this.channelsFor(hold, { perfNotes: entry.perf.notes, controls: entry.controls });
       if (channels.length) muteChannels = channels;
     }
     this.refreshLive({ muteChannels, changeTick: kind === "press" ? hold.pressTick : hold.releaseTick });
@@ -988,23 +996,24 @@ export class MusicLabAudioEngine {
   }
 
   /**
-   * The MIDI channels a Mute hold silences. A stem target ("stem:<id>")
-   * reaches no MIDI channel. The generated percussion channel joins a
-   * percussion group Mute, or a single-track Mute on the generated track.
+   * The MIDI channels a Mute hold or span silences: the channels of the
+   * source notes, the performed notes (perfNotes: fill, groove and follow
+   * hits) and the controls (controls) on the tracks it reaches. A stem
+   * target ("stem:<id>") reaches no MIDI channel. No channel is invented:
+   * a channel with no matching note or control is never silenced.
    */
-  channelsFor(hold) {
+  channelsFor(hold, { perfNotes = [], controls = [] } = {}) {
     if (hold.scope === "track" && isStemTarget(hold.track)) return [];
     const track = hold.scope === "track" ? decodeMidiTarget(hold.track) : null;
     const channels = new Set();
-    for (const note of this.notes) {
-      if (this.groupOf(note.track, note.channel) !== hold.group) continue;
-      if (track !== null && note.track !== track) continue;
-      channels.add(note.channel);
-    }
-    const rules = this.spec.track_groups;
-    if (hold.group === "percussion" && (track === null || track === rules.generated_percussion_track)) {
-      channels.add(rules.generated_percussion_channel_index);
-    }
+    const reach = (name, channel) => {
+      if (typeof name !== "string" || !Number.isInteger(channel)) return;
+      if (track !== null && name !== track) return;
+      if (this.groupOf(name, channel) === hold.group) channels.add(channel);
+    };
+    for (const note of this.notes ?? []) reach(note.track, note.channel);
+    for (const note of perfNotes) if (!note.stem_target) reach(note.track, note.channel);
+    for (const control of controls) reach(control.track, control.channel);
     return [...channels].sort((a, b) => a - b);
   }
 
@@ -1038,7 +1047,7 @@ export class MusicLabAudioEngine {
       const overlay = this.fx.evaluateStemOverlayNotes(spans, this.stemGroups ?? {}, this.ppq);
       const synthNotes = overlay.length ? sortNotes([...perf.notes, ...overlay]) : perf.notes;
       // MIDI Out also lifts CC64 under every Mute (the synth has no pedal).
-      const midiControls = this.muteSustain(controls, spans);
+      const midiControls = this.muteSustain(controls, spans, perf.notes);
       entry = {
         spans,
         perf,
@@ -1059,17 +1068,18 @@ export class MusicLabAudioEngine {
 
   /**
    * MIDI Out's controls for a lap: controls with CC64 sustain held off over
-   * every Mute span on each MIDI channel the Mute reaches (channelsFor), so
-   * an external synth never sustains a muted note. Source CC64 inside a
-   * Mute is dropped; at the Mute's end the pedal the source holds there
-   * comes back. A stem Mute reaches no channel.
+   * every Mute span on each MIDI channel the Mute reaches (channelsFor, with
+   * the lap's performed notes and controls), so an external synth never
+   * sustains a muted note. Source CC64 inside a Mute is dropped; at the
+   * Mute's end the pedal the source holds there comes back. A stem Mute
+   * reaches no channel, and a channel nothing in the lap uses gets no mask.
    */
-  muteSustain(controls, spans) {
+  muteSustain(controls, spans, perfNotes = []) {
     const windows = new Map();
     for (const span of spans) {
       if (this.effects.get(span.effect)?.stem_dsp_mode !== "gain_ramp_silence") continue;
       if (!(span.end_tick > span.start_tick)) continue;
-      for (const channel of this.channelsFor(span)) {
+      for (const channel of this.channelsFor(span, { perfNotes, controls })) {
         if (!windows.has(channel)) windows.set(channel, []);
         windows.get(channel).push([span.start_tick, span.end_tick]);
       }
@@ -1130,8 +1140,9 @@ export class MusicLabAudioEngine {
 
   /** Whether a synth voice or MIDI Out note generated by a live hold still sounds. */
   holdSounding(hold, now) {
-    const marker = `~live~${hold.fxId}~`;
-    const ours = (id) => typeof id === "string" && id.includes(marker);
+    // Copied notes are "<note>~live~<fxId>~...", generated hits "live~<fxId>~...".
+    const prefix = `live~${hold.fxId}~`;
+    const ours = (id) => typeof id === "string" && (id.startsWith(prefix) || id.includes(`~${prefix}`));
     if (this.synth && typeof this.synth.activeVoices === "function") {
       if (this.synth.activeVoices(now).some((voice) => ours(voice.note?.note_id))) return true;
     }
@@ -1215,15 +1226,24 @@ export class MusicLabAudioEngine {
     }
     const group = note.stem_target ? "percussion" : this.groupOf(note.track, note.channel);
     let cutSeconds = Infinity;
+    let spanCut = false; // A span (Mute or Short) cuts the sound, not its own length.
     if (note.channel === 9 || group === "percussion") {
       const shot = this.synth.shot?.(note.pitch);
       if (shot && this.timing) {
         const cut = drumCutSamples(note, group, spans, this.timing, this.effects, shot.length);
         cutSeconds = cut / this.timing.sampleRate;
+        spanCut = cut < shot.length;
       }
     } else if (this.timing) {
       // A melodic release never rings into a later Mute.
       cutSeconds = muteCutSamples(note, group, spans, this.timing, this.effects) / this.timing.sampleRate;
+      spanCut = Number.isFinite(cutSeconds);
+    }
+    if (durationSec !== null && spanCut) {
+      // A late start: the span cut is measured from the note's own start
+      // tick, so the time already gone since then comes off it.
+      cutSeconds -= Math.max(0, note.duration_tick * this.clock.spt - duration);
+      if (!(cutSeconds > 0)) return;
     }
     this.synth.scheduleNote(note, time, duration, group, { cutSeconds, lap });
   }

@@ -229,7 +229,10 @@ describe("C10: a single-track percussion Mute on a WAV stem leaves MIDI drums al
     assert.deepEqual(engine.channelsFor({ group: "percussion", scope: "track", track: "stem:drums" }), []);
     assert.deepEqual(engine.channelsFor({ group: "melodic", scope: "track", track: "stem:pad" }), []);
     assert.deepEqual(engine.channelsFor({ group: "percussion", scope: "track", track: "Drums" }), [9]);
-    assert.deepEqual(engine.channelsFor({ group: "percussion", scope: "track", track: GENERATED }), [9]);
+    // Round 4 C32: the generated track reaches channel 10 only when it has hits there.
+    assert.deepEqual(engine.channelsFor({ group: "percussion", scope: "track", track: GENERATED }), []);
+    const hits = [{ note_id: "live~1~hat~0", pitch: 42, start_tick: 0, duration_tick: 60, velocity: 90, channel: 9, track: GENERATED }];
+    assert.deepEqual(engine.channelsFor({ group: "percussion", scope: "track", track: GENERATED }, { perfNotes: hits }), [9]);
     assert.deepEqual(engine.channelsFor({ group: "percussion", scope: "group", track: null }), [9]);
     assert.deepEqual(engine.channelsFor({ group: "melodic", scope: "track", track: "Keys" }), [0]);
   });
