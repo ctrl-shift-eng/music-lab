@@ -1,0 +1,194 @@
+// Pure helpers for the Punch-in FX workbench UI.
+//
+// Nothing here touches the DOM or audio, so Node tests cover the key map,
+// position readouts, MIDI-only badges, timeline packing and span edits.
+
+export const GROUP_ORDER = Object.freeze(["melodic", "percussion"]);
+export const GROUP_LABEL = Object.freeze({ melodic: "Melodic", percussion: "Percussion" });
+
+/** Pads in deck order: melodic row first, then percussion, each by slot. */
+export function padRows(spec) {
+  return GROUP_ORDER.map((group) => ({
+    group,
+    label: GROUP_LABEL[group],
+    pads: spec.effects
+      .filter((effect) => effect.group === group)
+      .sort((a, b) => a.slot - b.slot),
+  }));
+}
+
+/** KeyboardEvent.code to effect id, from the spec's keyboard_code fields. */
+export function keyMap(spec) {
+  const map = new Map();
+  for (const effect of spec.effects) map.set(effect.keyboard_code, effect.id);
+  return map;
+}
+
+/** Keys the workbench owns besides the pads. KeyL is a pad, so Latch is a button. */
+export const TRANSPORT_KEYS = Object.freeze({ Space: "play_stop", KeyR: "arm_record" });
+
+/** True when a key event belongs to a text field and must not drive the deck. */
+export function isTypingTarget(target) {
+  if (!target || typeof target !== "object") return false;
+  const tag = String(target.tagName ?? "").toUpperCase();
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const type = String(target.type ?? "text").toLowerCase();
+    return !["button", "checkbox", "radio", "range", "reset", "submit"].includes(type);
+  }
+  return Boolean(target.isContentEditable);
+}
+
+/** Ticks per bar, beat and sixteenth for a session. */
+export function meter(ppq, timeSignature = [4, 4]) {
+  const [numerator, denominator] = timeSignature;
+  const beat = Math.max(1, Math.floor((ppq * 4) / denominator));
+  return { bar: beat * numerator, beat, sixteenth: Math.max(1, Math.floor(ppq / 4)), numerator, denominator };
+}
+
+/** "Bar:Beat:16th", 1-based, for a tick. */
+export function formatPosition(tick, ppq, timeSignature = [4, 4]) {
+  const m = meter(ppq, timeSignature);
+  const t = Math.max(0, Math.floor(tick));
+  const bar = Math.floor(t / m.bar) + 1;
+  const inBar = t % m.bar;
+  const beat = Math.floor(inBar / m.beat) + 1;
+  const sixteenth = Math.floor((inBar % m.beat) / m.sixteenth) + 1;
+  return `${bar}:${beat}:${sixteenth}`;
+}
+
+/** A dBFS readout and the kit role name for a meter snapshot. */
+export function meterReadout(snapshot) {
+  const state = snapshot?.state ?? "nominal";
+  const db = snapshot?.peak_dbfs;
+  const text = Number.isFinite(db) ? `${db.toFixed(1)} dB` : "-inf dB";
+  const label = state === "clip" ? "Clip" : state === "hot" ? "Hot" : "Nominal";
+  // Map -60..0 dBFS to 0..100 percent.
+  const percent = Number.isFinite(db) ? Math.max(0, Math.min(100, ((db + 60) / 60) * 100)) : 0;
+  return { state, text, label, percent };
+}
+
+/**
+ * Strips for every MIDI track and WAV stem. kind is "midi" or "wav"; target
+ * is the name used for a single-track span (the track or stem name).
+ */
+export function strips(session) {
+  const tracks = (session.tracks ?? []).map((track) => ({
+    kind: "midi",
+    key: `midi:${track.name}`,
+    target: track.name,
+    name: track.name,
+    group: track.group,
+    detail: `${track.note_count} notes, ch ${track.channel + 1}`,
+    linked: null,
+  }));
+  const stems = (session.stems ?? []).map((stem) => ({
+    kind: "wav",
+    key: `wav:${stem.stem_id}`,
+    target: stem.name,
+    stemId: stem.stem_id,
+    name: stem.name,
+    group: stem.group,
+    detail: `${Number(stem.duration_sec).toFixed(1)} s, ${stem.channels === 1 ? "mono" : "stereo"}`,
+    linked: stem.linked_midi_track ?? null,
+  }));
+  return [...tracks, ...stems];
+}
+
+/**
+ * Whether a pad needs the "MIDI only" badge: the effect has no stem DSP, and
+ * the targeted bus (group scope) or track (single-track scope) has a WAV stem
+ * with no MIDI track attached.
+ */
+export function midiOnlyBadge(effect, { scope, target, stripList }) {
+  if (!effect.stem_midi_only) return false;
+  const unlinked = (strip) => strip.kind === "wav" && !strip.linked && strip.group === effect.group;
+  if (scope === "track") return Boolean(target && unlinked(target));
+  return stripList.some(unlinked);
+}
+
+/**
+ * Lay spans of one group into rows so overlapping spans never share a row.
+ * Returns [{ span, row }] and the row count (at least 1).
+ */
+export function packSpans(spans) {
+  const sorted = [...spans].sort(
+    (a, b) => a.start_tick - b.start_tick || a.end_tick - b.end_tick || String(a.fx_id).localeCompare(String(b.fx_id)),
+  );
+  const rowEnds = [];
+  const placed = [];
+  for (const span of sorted) {
+    let row = rowEnds.findIndex((end) => end <= span.start_tick);
+    if (row === -1) {
+      row = rowEnds.length;
+      rowEnds.push(span.end_tick);
+    } else {
+      rowEnds[row] = span.end_tick;
+    }
+    placed.push({ span, row });
+  }
+  return { placed, rows: Math.max(1, rowEnds.length) };
+}
+
+/**
+ * The visible parts of a hold on the loop: from its press to now, wrapped
+ * into [loopStart, loopEnd). Ticks are the engine's unwrapped ticks.
+ */
+export function holdPieces(pressTick, nowTick, loopStart, loopEnd) {
+  const length = loopEnd - loopStart;
+  if (!(length > 0) || !(nowTick > pressTick)) return [];
+  if (nowTick - pressTick >= length) return [[loopStart, loopEnd]];
+  const wrap = (t) => loopStart + ((((t - loopStart) % length) + length) % length);
+  const start = wrap(pressTick);
+  const end = start + (nowTick - pressTick);
+  if (end <= loopEnd) return [[start, end]];
+  return [
+    [start, loopEnd],
+    [loopStart, loopStart + (end - loopEnd)],
+  ];
+}
+
+/**
+ * A move_fx_span op that shifts or resizes a span, clamped to [0, limit].
+ * edit is "move", "start" or "end"; delta is in ticks. Returns null when the
+ * edit would change nothing or leave an empty span.
+ */
+export function spanEditOp(span, edit, delta, limit) {
+  let start = span.start_tick;
+  let end = span.end_tick;
+  if (edit === "move") {
+    const shift = Math.max(-start, Math.min(delta, limit - end));
+    start += shift;
+    end += shift;
+  } else if (edit === "start") {
+    start = Math.max(0, Math.min(start + delta, end - 1));
+  } else if (edit === "end") {
+    end = Math.min(limit, Math.max(end + delta, start + 1));
+  } else {
+    throw new Error(`unknown span edit ${edit}`);
+  }
+  if (start === span.start_tick && end === span.end_tick) return null;
+  return { op: "move_fx_span", fx_id: span.fx_id, start_tick: start, end_tick: end };
+}
+
+/** A short scope badge for a span: "Group" or "Track: name". */
+export function scopeBadge(span) {
+  return span.scope === "track" ? `Track: ${span.track}` : "Group";
+}
+
+/** One-line description of a span for lists and screen readers. */
+export function describeSpan(span, effects, ppq, timeSignature) {
+  const effect = effects.get(span.effect);
+  const label = effect ? effect.label : span.effect;
+  const from = formatPosition(span.start_tick, ppq, timeSignature);
+  const to = formatPosition(span.end_tick, ppq, timeSignature);
+  return `${label}, ${GROUP_LABEL[span.group] ?? span.group}, ${scopeBadge(span)}, ${from} to ${to}`;
+}
+
+/** File size for a render link. */
+export function formatBytes(size) {
+  if (!Number.isFinite(size)) return "";
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}

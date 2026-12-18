@@ -8,6 +8,7 @@ import json
 import mimetypes
 import shutil
 import socket
+import sys
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,9 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY_BYTES = 2 * 1024 * 1024
 WEB_ROOT = Path(__file__).resolve().parent / "web"
+# The pinned CSE Kit lives at the repository root, beside src/.
+KIT_ROOT = Path(__file__).resolve().parents[2] / "vendor" / "cse-kit"
+KIT_PREFIX = "/vendor/cse-kit/"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -33,6 +37,9 @@ _TYPES = {
     ".json": "application/json; charset=utf-8",
     ".svg": "image/svg+xml",
     ".woff2": "font/woff2",
+    ".otf": "font/otf",
+    ".png": "image/png",
+    ".pdf": "application/pdf",
     ".mid": "audio/midi",
     ".wav": "audio/wav",
 }
@@ -82,7 +89,7 @@ class MusicLabServer(ThreadingHTTPServer):
 
     def __init__(
         self, session: LocalSession, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-        *, quiet: bool = False, web_root: Path = WEB_ROOT,
+        *, quiet: bool = False, web_root: Path = WEB_ROOT, kit_root: Path = KIT_ROOT,
     ) -> None:
         if ":" in host:
             self.address_family = socket.AF_INET6
@@ -91,7 +98,14 @@ class MusicLabServer(ThreadingHTTPServer):
         self.lock = threading.RLock()
         self.quiet = quiet
         self.web_root = web_root.resolve()
+        self.kit_root = kit_root.resolve()
         self.bind_host = host
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        """Stay quiet when a browser drops a keep-alive connection."""
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
     @property
     def port(self) -> int:
@@ -176,7 +190,10 @@ class MusicLabHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.NOT_FOUND, "not found")
         if self.command != "GET":
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
-        self._static(path)
+        if path.startswith(KIT_PREFIX):
+            self._static_file(self.server.kit_root, path[len(KIT_PREFIX) :], index=False)
+        else:
+            self._static_file(self.server.web_root, path, index=True)
 
     def _check_host(self) -> None:
         """Refuse other host names on a loopback server (DNS rebinding)."""
@@ -254,9 +271,9 @@ class MusicLabHandler(BaseHTTPRequestHandler):
         disposition = f'attachment; filename="{path.name}"'
         self._file(path, _TYPES[path.suffix], disposition)
 
-    def _static(self, path: str) -> None:
-        root = self.server.web_root
-        relative = unquote(path).lstrip("/") or "index.html"
+    def _static_file(self, root: Path, path: str, *, index: bool) -> None:
+        """Serve a file inside root. Hidden names, traversal and links out are refused."""
+        relative = unquote(path).lstrip("/") or ("index.html" if index else "")
         parts = relative.split("/")
         if (
             "\\" in relative
@@ -265,7 +282,7 @@ class MusicLabHandler(BaseHTTPRequestHandler):
         ):
             raise ApiError(HTTPStatus.NOT_FOUND, "not found")
         target = root.joinpath(*parts)
-        if target.is_dir():
+        if index and target.is_dir():
             target = target / "index.html"
         try:
             resolved = target.resolve(strict=True)

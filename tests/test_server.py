@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from music_lab.server import MAX_BODY_BYTES, WEB_ROOT, make_server
+from music_lab.server import KIT_ROOT, MAX_BODY_BYTES, WEB_ROOT, make_server
 from music_lab.session import LocalSession, create_demo_session
 
 from synthetic_wav import wav_bytes
@@ -173,6 +173,35 @@ class ServerTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.json("GET", path, status=404)
 
+    def test_serves_the_pinned_cse_kit(self):
+        self.assertTrue((KIT_ROOT / "cse-kit.lock.json").is_file())
+        for path, kind in [
+            ("css/cse-kit.css", "text/css; charset=utf-8"),
+            ("js/cse-theme.js", "text/javascript; charset=utf-8"),
+            ("svg/cse-micro-light.svg", "image/svg+xml"),
+            ("fonts/IBMPlexSans-Regular-Latin.woff2", "font/woff2"),
+            ("fonts/OpenCherry-Regular.otf", "font/otf"),
+            ("png/favicon-32.png", "image/png"),
+            ("tokens.json", "application/json; charset=utf-8"),
+        ]:
+            with self.subTest(path=path):
+                response, payload = self.request("GET", f"/vendor/cse-kit/{path}")
+                self.assertEqual((response.status, response.getheader("Content-Type")), (200, kind))
+                self.assertEqual(payload, (KIT_ROOT / path).read_bytes())
+        for path in (
+            "/vendor/cse-kit/",
+            "/vendor/cse-kit/css",
+            "/vendor/cse-kit/../../README.md",
+            "/vendor/cse-kit/%2e%2e/%2e%2e/pyproject.toml",
+            "/vendor/cse-kit/css/..%2f..%2f..%2fREADME.md",
+            "/vendor/cse-kit/.hidden",
+            "/vendor/cse-kit/missing.css",
+            "/vendor/other/file.css",
+        ):
+            with self.subTest(path=path):
+                self.json("GET", path, status=404)
+        self.json("POST", "/vendor/cse-kit/css/cse-kit.css", {}, status=405)
+
     def test_package_data_ships_the_web_modules(self):
         with open(Path(__file__).resolve().parents[1] / "pyproject.toml", "rb") as handle:
             package_data = tomllib.load(handle)["tool"]["setuptools"]["package-data"]["music_lab"]
@@ -218,12 +247,23 @@ class StaticContainmentTests(unittest.TestCase):
             create_demo_session(root / "session")
             from music_lab.server import MusicLabServer
 
-            server = MusicLabServer(LocalSession(root / "session"), port=0, quiet=True, web_root=web)
+            kit = root / "kit"
+            kit.mkdir()
+            os.symlink(root / "private.txt", kit / "leak.txt")
+            server = MusicLabServer(
+                LocalSession(root / "session"), port=0, quiet=True, web_root=web, kit_root=kit
+            )
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
                 connection.request("GET", "/leak.txt")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 404)
+                self.assertNotIn(b"private", response.read())
+                connection.close()
+                connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+                connection.request("GET", "/vendor/cse-kit/leak.txt")
                 response = connection.getresponse()
                 self.assertEqual(response.status, 404)
                 self.assertNotIn(b"private", response.read())

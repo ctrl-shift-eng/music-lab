@@ -1,5 +1,7 @@
 """Check public source, including staged blobs and reachable Git history."""
 
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -71,6 +73,20 @@ _HISTORY_REFS = (
     "--all",
 )
 _LFS = re.compile(r"(?:^|\s)(?:filter|diff|merge)=lfs(?:\s|$)", re.IGNORECASE)
+# Binary assets of the pinned CSE Kit pass only when the kit's own
+# manifest.json and cse-kit.lock.json list the same SHA-256 for the exact
+# bytes, the lock vouches for the manifest, and the file starts with the
+# signature of its format. Any other binary file is still rejected.
+_KIT_ROOT = ("vendor", "cse-kit")
+_KIT_MANIFEST = "vendor/cse-kit/manifest.json"
+_KIT_LOCK = "vendor/cse-kit/cse-kit.lock.json"
+_KIT_BINARIES = {"fonts": (".woff2", ".otf"), "png": (".png",), "print": (".pdf",)}
+_KIT_MAGIC = {
+    ".woff2": (b"wOF2",),
+    ".otf": (b"OTTO", b"\x00\x01\x00\x00"),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".pdf": (b"%PDF-",),
+}
 _EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55\ufe0f\u20e3]")
 
 
@@ -89,7 +105,60 @@ def _path_checks(path: PurePosixPath) -> list[str]:
     return _matches(str(path))
 
 
-def _content_checks(path: PurePosixPath, data: bytes) -> list[str]:
+def _kit_asset(path: PurePosixPath) -> str | None:
+    """The manifest key of an allowed kit binary path, or None."""
+    parts = path.parts
+    if len(parts) != 4 or parts[:2] != _KIT_ROOT:
+        return None
+    if PurePosixPath(parts[3]).suffix not in _KIT_BINARIES.get(parts[2], ()):
+        return None
+    return f"{parts[2]}/{parts[3]}"
+
+
+def _json_files(data: bytes | None) -> dict[str, str]:
+    """The path to SHA-256 map of a kit manifest or lock file."""
+    if data is None:
+        return {}
+    try:
+        files = json.loads(data.decode("utf-8")).get("files")
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        return {}
+    if not isinstance(files, dict):
+        return {}
+    return {
+        rel: meta["sha256"]
+        for rel, meta in files.items()
+        if isinstance(meta, dict) and isinstance(meta.get("sha256"), str)
+    }
+
+
+def kit_hashes(manifest: bytes | None, lock: bytes | None) -> dict[str, str]:
+    """Binary kit hashes that the manifest and the lock both vouch for."""
+    locked = _json_files(lock)
+    if manifest is None or locked.get("manifest.json") != hashlib.sha256(manifest).hexdigest():
+        return {}
+    listed = _json_files(manifest)
+    return {
+        rel: digest
+        for rel, digest in listed.items()
+        if locked.get(rel) == digest and _kit_asset(PurePosixPath(*_KIT_ROOT, rel)) == rel
+    }
+
+
+def _verified_kit_binary(path: PurePosixPath, data: bytes, hashes: dict[str, str]) -> bool:
+    rel = _kit_asset(path)
+    if rel is None or rel not in hashes:
+        return False
+    if not data.startswith(_KIT_MAGIC[path.suffix]):
+        return False
+    return hashlib.sha256(data).hexdigest() == hashes[rel]
+
+
+def _content_checks(
+    path: PurePosixPath, data: bytes, kit: dict[str, str] | None = None
+) -> list[str]:
+    if kit and _verified_kit_binary(path, data, kit):
+        return []
     if b"\x00" in data or data.startswith((b"MThd", b"RIFF", b"fLaC", b"OggS", b"ID3")):
         return ["binary or media content"]
     try:
@@ -113,8 +182,13 @@ def _walk_error(error: OSError) -> None:
     raise error
 
 
+def _read_regular(file: Path) -> bytes | None:
+    return file.read_bytes() if file.is_file() and not file.is_symlink() else None
+
+
 def _worktree(root: Path) -> list[str]:
     findings: list[str] = []
+    kit = kit_hashes(_read_regular(root / _KIT_MANIFEST), _read_regular(root / _KIT_LOCK))
     for directory, dirs, files in os.walk(root, onerror=_walk_error):
         for name in sorted(dirs + files):
             file = Path(directory) / name
@@ -131,7 +205,7 @@ def _worktree(root: Path) -> list[str]:
                 dirs.remove(name)
             if not is_dir and not problems:
                 if file.is_file():
-                    problems = _content_checks(path, file.read_bytes())
+                    problems = _content_checks(path, file.read_bytes(), kit)
                 else:
                     problems.append("non-regular file")
             findings.extend(f"{path}: {problem}" for problem in problems)
@@ -162,13 +236,23 @@ def _git_checks(root: Path, scan_commits: bool) -> list[str]:
     seen: set[tuple[str, bytes, bytes]] = set()
 
     def inspect(source: str, entries: bytes) -> None:
+        rows = []
         for entry in entries.split(b"\0"):
             if not entry:
                 continue
             header, raw_path = entry.split(b"\t", 1)
             mode, middle, last = header.split()
             oid = middle if source == "index" else last
-            name = raw_path.decode("utf-8")
+            rows.append((raw_path.decode("utf-8"), mode, oid))
+        # Kit binaries are verified against the manifest and lock of the
+        # same tree: the index, or the commit being scanned.
+        blobs = {
+            name: _git(root, "cat-file", "blob", oid.decode())
+            for name, mode, oid in rows
+            if name in (_KIT_MANIFEST, _KIT_LOCK) and mode in (b"100644", b"100755")
+        }
+        kit = kit_hashes(blobs.get(_KIT_MANIFEST), blobs.get(_KIT_LOCK))
+        for name, mode, oid in rows:
             if (name, mode, oid) in seen:
                 continue
             seen.add((name, mode, oid))
@@ -186,7 +270,7 @@ def _git_checks(root: Path, scan_commits: bool) -> list[str]:
                     and oid == b"e5fb5b35bd3739b411c1e50b8d16200e9932dbc1"
                 ):
                     data = data.replace(b'"nyc-' + b'music"', b'"example"', 1)
-                problems = _content_checks(path, data)
+                problems = _content_checks(path, data, kit)
             findings.extend(f"{source} {path}: {problem}" for problem in problems)
 
     inspect("index", _git(root, "ls-files", "--stage", "-z"))

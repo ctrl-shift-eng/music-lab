@@ -4,58 +4,203 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Music Lab</title>
-<style>
-  :root { --paper: #f7f3e8; --ink: #1d1d1b; --line: #1d1d1b; }
-  @media (prefers-color-scheme: dark) {
-    :root { --paper: #1d1d1b; --ink: #f7f3e8; --line: #f7f3e8; }
-  }
-  html { background: var(--paper); color: var(--ink); }
-  body {
-    margin: 0 auto; max-width: 44rem; padding: 2rem 1rem;
-    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-  }
-  h1 { font-size: 1.5rem; margin: 0 0 1rem; }
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0; }
-  dt { font-weight: 600; }
-  section { border: 1px solid var(--line); padding: 1rem; margin: 1rem 0; }
-  footer { border-top: 1px solid var(--line); margin-top: 2rem; padding-top: 0.75rem; font-size: 0.875rem; }
-  a { color: inherit; }
-  a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-</style>
+<title>Music Lab · Punch-in FX workbench</title>
+<link rel="icon" type="image/svg+xml" href="/vendor/cse-kit/svg/favicon.svg">
+<script src="/vendor/cse-kit/js/cse-theme-init.js"></script>
+<link rel="stylesheet" href="/vendor/cse-kit/css/cse-kit.css">
+<link rel="stylesheet" href="/styles.css">
 </head>
-<body>
-<main>
-  <h1>Music Lab</h1>
-  <p>The local session server is running. The Punch-in FX workbench arrives in a later release.</p>
-  <section aria-live="polite">
-    <dl id="summary"><dt>Session</dt><dd>Loading</dd></dl>
-  </section>
-  <p>API: <a href="/api/health">health</a>, <a href="/api/session">session</a>, <a href="/api/spec">FX spec</a>.</p>
-</main>
-<footer>A Ctrl Shift Engineering product</footer>
-<script type="module">
-  const summary = document.getElementById("summary");
-  const row = (label, value) => {
-    const dt = document.createElement("dt");
-    const dd = document.createElement("dd");
-    dt.textContent = label;
-    dd.textContent = String(value);
-    return [dt, dd];
-  };
-  try {
-    const response = await fetch("/api/session", { cache: "no-store" });
-    const session = await response.json();
-    summary.replaceChildren(
-      ...row("Session", session.session),
-      ...row("Tempo", `${session.bpm} BPM, ${session.ppq} PPQ`),
-      ...row("MIDI tracks", session.tracks.length),
-      ...row("WAV stems", session.stems.length),
-      ...row("FX spans", session.fx_spans.length),
-    );
-  } catch (error) {
-    summary.replaceChildren(...row("Session", "Could not load the session"));
-  }
-</script>
+<body class="cse wb">
+<a class="cse-skip-link" href="#pad-deck">Skip to the pad deck</a>
+<div class="wb-shell">
+  <div class="cse-stripe" aria-hidden="true">
+    <div class="cse-stripe-c"></div>
+    <div class="cse-stripe-p"></div>
+    <div class="cse-stripe-s"></div>
+    <div class="cse-stripe-e"></div>
+  </div>
+
+  <header class="cse-header wb-top">
+    <div class="cse-brand-lockup">
+      <span class="cse-logo">
+        <img src="/vendor/cse-kit/svg/cse-mark-light.svg" alt="" width="32" height="32" class="cse-logo-light">
+        <img src="/vendor/cse-kit/svg/cse-mark-dark.svg" alt="" width="32" height="32" class="cse-logo-dark">
+      </span>
+      <div>
+        <h1 class="cse-brand-title">Music Lab</h1>
+        <div class="cse-caption cse-muted">Punch-in FX workbench</div>
+      </div>
+    </div>
+    <div class="wb-session" aria-label="Session">
+      <span class="cse-tag cse-tag-outline" id="session-name">Loading</span>
+      <span class="cse-caption" id="session-meta">Session not loaded</span>
+    </div>
+    <div class="wb-actions">
+      <div class="wb-midi">
+        <button type="button" class="cse-btn cse-btn-sm" id="midi-toggle" aria-expanded="false" aria-controls="midi-panel">
+          MIDI I/O <span class="wb-pill" id="midi-pill" data-state="off">Off</span>
+        </button>
+        <div class="cse-panel wb-popover" id="midi-panel" role="dialog" aria-labelledby="midi-title" hidden>
+          <header class="cse-panel-header">
+            <h2 class="wb-heading" id="midi-title">MIDI I/O</h2>
+            <button type="button" class="cse-btn cse-btn-sm cse-btn-ghost" id="midi-close">Close</button>
+          </header>
+          <div class="cse-panel-body cse-stack-sm">
+            <p class="cse-body-s" id="midi-status">Web MIDI is not connected.</p>
+            <button type="button" class="cse-btn cse-btn-sm" id="midi-connect">Connect Web MIDI</button>
+            <p class="cse-caption cse-muted" id="midi-inputs">Inputs: none. Pads listen on channel 10, notes 53 to 76.</p>
+            <div class="cse-field">
+              <label class="cse-field-label" for="midi-output">MIDI Out port</label>
+              <select id="midi-output" class="cse-select cse-select-sm" disabled>
+                <option value="">No output</option>
+              </select>
+            </div>
+            <button type="button" role="switch" class="cse-switch" id="midi-out-switch" aria-checked="false" disabled>
+              <span class="cse-switch-track" aria-hidden="true"><span class="cse-switch-thumb"></span></span>
+              <span>Send to MIDI Out</span>
+            </button>
+            <button type="button" role="switch" class="cse-switch" id="synth-switch" aria-checked="true">
+              <span class="cse-switch-track" aria-hidden="true"><span class="cse-switch-thumb"></span></span>
+              <span>Built-in synth</span>
+            </button>
+            <button type="button" class="cse-btn cse-btn-sm" id="panic">All notes off</button>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="cse-btn cse-btn-sm" id="bake-midi">Bake MIDI</button>
+      <button type="button" class="cse-btn cse-btn-sm" id="bake-wav">Bake WAV</button>
+      <div class="cse-theme-toggle" role="group" aria-label="Theme" data-cse-theme-toggle>
+        <button type="button" class="cse-theme-btn" data-cse-theme-value="system" aria-pressed="true">System</button>
+        <button type="button" class="cse-theme-btn" data-cse-theme-value="light" aria-pressed="false">Light</button>
+        <button type="button" class="cse-theme-btn" data-cse-theme-value="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="wb-banner" id="capability-banner" role="alert" hidden>
+    <span class="cse-label">Limited</span>
+    <span id="capability-text"></span>
+  </div>
+
+  <main class="wb-main" id="main-content">
+    <section class="wb-upper" aria-label="Transport, tracks and timeline">
+      <div class="cse-transport wb-transport" role="toolbar" aria-label="Transport">
+        <div class="cse-transport-controls">
+          <button type="button" class="cse-btn cse-btn-primary cse-btn-sm" id="play" aria-pressed="false" aria-keyshortcuts="Space">
+            <span id="play-label">Play</span> <kbd class="cse-keycap">Space</kbd>
+          </button>
+          <button type="button" class="cse-btn cse-btn-sm wb-record" id="record" aria-pressed="false" aria-keyshortcuts="R">
+            <span class="wb-rec-dot" aria-hidden="true"></span><span id="record-label">Record off</span> <kbd class="cse-keycap">R</kbd>
+          </button>
+          <button type="button" class="cse-btn cse-btn-sm" id="latch" aria-pressed="false">
+            <span id="latch-label">Latch off</span>
+          </button>
+          <span class="cse-toolbar-sep" aria-hidden="true"></span>
+          <div class="wb-segment" role="group" aria-label="Scope">
+            <button type="button" class="cse-btn cse-btn-sm" id="scope-group" aria-pressed="true">Group</button>
+            <button type="button" class="cse-btn cse-btn-sm" id="scope-track" aria-pressed="false" aria-keyshortcuts="Shift">Single track</button>
+          </div>
+          <label class="cse-sr-only" for="target">Target track or stem</label>
+          <select id="target" class="cse-select cse-select-sm wb-target"></select>
+          <span class="cse-toolbar-sep" aria-hidden="true"></span>
+          <button type="button" class="cse-btn cse-btn-sm" id="undo-span" disabled>Undo last span</button>
+        </div>
+        <div class="cse-transport-readout wb-readout" aria-label="Playhead">
+          <span><span class="wb-readout-label">Pos</span> <span id="position">1:1:1</span></span>
+          <span class="cse-muted"><span class="wb-readout-label">Tick</span> <span id="tick">0</span></span>
+          <span class="wb-state" id="transport-state" data-state="stopped">Stopped</span>
+        </div>
+        <div class="wb-meters" aria-label="Peak meters">
+          <div class="cse-meter wb-meter" role="meter" aria-label="Percussion level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-meter="percussion">
+            <span class="wb-meter-name">Perc</span>
+            <div class="cse-meter-track"><div class="cse-meter-fill" data-meter-fill></div></div>
+            <span class="cse-meter-readout" data-meter-text>-inf dB · Nominal</span>
+          </div>
+          <div class="cse-meter wb-meter" role="meter" aria-label="Melodic level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-meter="melodic">
+            <span class="wb-meter-name">Mel</span>
+            <div class="cse-meter-track"><div class="cse-meter-fill" data-meter-fill></div></div>
+            <span class="cse-meter-readout" data-meter-text>-inf dB · Nominal</span>
+          </div>
+          <div class="cse-meter wb-meter" role="meter" aria-label="Master level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-meter="master">
+            <span class="wb-meter-name">Master</span>
+            <div class="cse-meter-track"><div class="cse-meter-fill" data-meter-fill></div></div>
+            <span class="cse-meter-readout" data-meter-text>-inf dB · Nominal</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="wb-split">
+        <aside class="cse-panel wb-strips" aria-labelledby="strips-title">
+          <header class="cse-panel-header">
+            <div>
+              <div class="cse-label cse-muted">Tracks and stems</div>
+              <h2 class="wb-heading" id="strips-title">Bus groups</h2>
+            </div>
+            <span class="cse-caption cse-muted" id="strip-count"></span>
+          </header>
+          <ul class="wb-strip-list" id="strip-list"></ul>
+          <footer class="cse-panel-footer wb-renders">
+            <div class="cse-label cse-muted">Renders</div>
+            <ul class="wb-render-list" id="render-list" aria-live="polite"></ul>
+          </footer>
+        </aside>
+
+        <section class="cse-panel wb-timeline" aria-labelledby="timeline-title">
+          <header class="cse-panel-header">
+            <div>
+              <div class="cse-label cse-muted">Live FX spans</div>
+              <h2 class="wb-heading" id="timeline-title">Timeline</h2>
+            </div>
+            <div class="wb-legend cse-caption" aria-label="Legend">
+              <span><span class="wb-swatch wb-swatch-mel" aria-hidden="true"></span>Melodic, diagonal</span>
+              <span><span class="wb-swatch wb-swatch-perc" aria-hidden="true"></span>Percussion, vertical</span>
+              <span><span class="wb-swatch wb-swatch-live" aria-hidden="true"></span>Live hold, dashed</span>
+            </div>
+          </header>
+          <div class="wb-canvas-wrap">
+            <canvas id="timeline" aria-label="FX span timeline. Use the span list below to select spans with the keyboard."></canvas>
+          </div>
+          <div class="wb-span-edit" id="span-edit" role="group" aria-label="Selected span">
+            <span class="cse-caption" id="span-selected">No span selected. Click a span or pick one from the list.</span>
+            <div class="wb-span-buttons">
+              <button type="button" class="cse-btn cse-btn-sm" data-edit="move" data-delta="-1" disabled>Move earlier</button>
+              <button type="button" class="cse-btn cse-btn-sm" data-edit="move" data-delta="1" disabled>Move later</button>
+              <button type="button" class="cse-btn cse-btn-sm" data-edit="start" data-delta="-1" disabled>Start earlier</button>
+              <button type="button" class="cse-btn cse-btn-sm" data-edit="end" data-delta="1" disabled>End later</button>
+              <button type="button" class="cse-btn cse-btn-sm" data-edit="end" data-delta="-1" disabled>End earlier</button>
+              <button type="button" class="cse-btn cse-btn-sm" id="delete-span" disabled>Delete span</button>
+            </div>
+          </div>
+          <details class="wb-span-details">
+            <summary class="cse-caption">Span list (<span id="span-count">0</span>)</summary>
+            <ul class="wb-span-list" id="span-list"></ul>
+          </details>
+        </section>
+      </div>
+    </section>
+
+    <section class="wb-deck" id="pad-deck" aria-labelledby="deck-title" tabindex="-1">
+      <div class="wb-deck-head">
+        <h2 class="wb-heading" id="deck-title">Punch-in FX pads</h2>
+        <span class="cse-caption cse-muted" id="deck-hint">MIDI In channel 10. Hold a key or pad. Hold Shift for single-track scope. Latch turns presses into toggles.</span>
+      </div>
+      <div class="wb-pad-rows" id="pad-rows"></div>
+    </section>
+  </main>
+
+  <footer class="cse-footer wb-footer">
+    <div class="cse-endorsement cse-caption">
+      <span class="cse-logo">
+        <img src="/vendor/cse-kit/svg/cse-micro-light.svg" alt="" width="16" height="16" class="cse-logo-light">
+        <img src="/vendor/cse-kit/svg/cse-micro-dark.svg" alt="" width="16" height="16" class="cse-logo-dark">
+      </span>
+      <span>A Ctrl Shift Engineering product</span>
+    </div>
+    <span class="cse-caption wb-status" id="status" role="status" aria-live="polite" data-level="info">Loading the session</span>
+    <span class="cse-caption">CSE Kit v1.0.1 · MIT</span>
+  </footer>
+</div>
+<script src="/vendor/cse-kit/js/cse-theme.js"></script>
+<script type="module" src="/js/app.mjs"></script>
 </body>
 </html>
