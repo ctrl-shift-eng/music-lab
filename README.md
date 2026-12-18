@@ -35,6 +35,13 @@ python3 -m music_lab replay "$session/edits.jsonl"
 ```
 
 You should see one note at tick 120. The duration stays at 96 ticks.
+
+To try the local session server with a synthetic groove, run
+`python3 -m music_lab serve --demo` and open the printed URL. Point
+`--session` at your own directory of MIDI files and WAV stems instead.
+The server never changes those files. It writes `edits.jsonl`,
+`track_groups.json` and `renders/` beside them.
+
 The [architecture guide](docs/architecture.md) covers the log format,
 the storage rules and the planned local clients.
 

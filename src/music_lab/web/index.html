@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Music Lab</title>
+<style>
+  :root { --paper: #f7f3e8; --ink: #1d1d1b; --line: #1d1d1b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #1d1d1b; --ink: #f7f3e8; --line: #f7f3e8; }
+  }
+  html { background: var(--paper); color: var(--ink); }
+  body {
+    margin: 0 auto; max-width: 44rem; padding: 2rem 1rem;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 1.5rem; margin: 0 0 1rem; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0; }
+  dt { font-weight: 600; }
+  section { border: 1px solid var(--line); padding: 1rem; margin: 1rem 0; }
+  footer { border-top: 1px solid var(--line); margin-top: 2rem; padding-top: 0.75rem; font-size: 0.875rem; }
+  a { color: inherit; }
+  a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Music Lab</h1>
+  <p>The local session server is running. The Punch-in FX workbench arrives in a later release.</p>
+  <section aria-live="polite">
+    <dl id="summary"><dt>Session</dt><dd>Loading</dd></dl>
+  </section>
+  <p>API: <a href="/api/health">health</a>, <a href="/api/session">session</a>, <a href="/api/spec">FX spec</a>.</p>
+</main>
+<footer>A Ctrl Shift Engineering product</footer>
+<script type="module">
+  const summary = document.getElementById("summary");
+  const row = (label, value) => {
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = label;
+    dd.textContent = String(value);
+    return [dt, dd];
+  };
+  try {
+    const response = await fetch("/api/session", { cache: "no-store" });
+    const session = await response.json();
+    summary.replaceChildren(
+      ...row("Session", session.session),
+      ...row("Tempo", `${session.bpm} BPM, ${session.ppq} PPQ`),
+      ...row("MIDI tracks", session.tracks.length),
+      ...row("WAV stems", session.stems.length),
+      ...row("FX spans", session.fx_spans.length),
+    );
+  } catch (error) {
+    summary.replaceChildren(...row("Session", "Could not load the session"));
+  }
+</script>
+</body>
+</html>

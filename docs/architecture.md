@@ -55,9 +55,43 @@ encode the result as lowercase hex. Different edits that reach the same
 notes have the same digest. The digest covers neither the recording nor
 the history of edits.
 
+## Local session server
+
+`music-lab serve --session DIR` serves one session directory on
+`127.0.0.1:8765`. `music-lab serve --demo` writes a synthetic four-bar
+groove to a temporary directory and removes it on exit.
+
+- **Inputs.** The server reads `.mid`, `.midi` and `.wav` files directly in
+  the directory and never changes them. It skips hidden files, symbolic
+  links and subdirectories. Note IDs take the MIDI file name as a prefix.
+- **Edits.** `POST /api/ops` checks the optional `expected_digest`, dry-runs
+  every operation and then appends them all to `edits.jsonl`, or none.
+- **Groups.** Track and stem group choices live in `track_groups.json`, so
+  `edits.jsonl` holds only edit operations.
+- **Renders.** `POST /api/bake/midi` and `POST /api/bake/wav` write only into
+  `renders/` with sanitized file names.
+
+The server answers only loopback host names when bound to loopback, takes
+JSON bodies up to 2 MiB and reports errors as `{"error": "..."}`.
+
+## Offline WAV render
+
+`music_lab.wav_render` uses only the standard library. It reads 8-, 16-,
+24- and 32-bit PCM and 32- or 64-bit float WAV stems, and writes 16-bit
+stereo PCM after a soft limiter. A built-in drum kit and harmonic
+oscillator play the baked MIDI, including CC7, CC10, CC11 and pitch bend.
+Stems get DSP versions of the Punch-in FX. Mute runs last, so it always
+wins. Follow and Random leap need MIDI and leave stem audio unchanged.
+The fill and hat overlays are the notes the FX engine generates, so the
+synthesizer plays them once on the percussion bus. Seeded noise makes every
+render byte-identical for the same inputs.
+
+`music-lab bake-wav --session DIR` writes a preview to `renders/`.
+`--input` and `--log` render a MIDI file and an edit log instead.
+
 ## Planned clients
 
-A local session server will own the log and serve short windows of audio.
+The local session server owns the log and serves stems and renders.
 Browser and native clients will share the same transport and editing model.
 A Model Context Protocol (MCP) interface will let a coding agent inspect
 notes and propose edits through the same server. Clients will compare the

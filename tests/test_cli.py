@@ -144,3 +144,117 @@ class CliTests(unittest.TestCase):
                 result = self.cli("bake-midi", "--log", self.log, *args, expected=1)
                 self.assertNotIn("Traceback", result.stderr)
         self.cli("bake-midi", "--log", self.log, "--output", self.root / "x.mid", "--group", "Keys", expected=2)
+
+
+class ServeAndBakeWavTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def cli(self, *args, expected=0):
+        result = subprocess.run(
+            [sys.executable, "-m", "music_lab", *map(str, args)],
+            text=True, check=False, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, expected, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    def serve(self, *args):
+        """Start the server, return its process and first five output lines."""
+        process = subprocess.Popen(
+            [sys.executable, "-m", "music_lab", "serve", "--port", "0", "--quiet", *map(str, args)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.terminate)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.stdout.close)
+        lines = [process.stdout.readline() for _ in range(5)]
+        self.assertIn("serving http://", lines[0], process.stderr.read() if process.poll() else "")
+        return process, lines
+
+    def test_serve_demo(self):
+        import urllib.request
+
+        process, lines = self.serve("--demo")
+        url = lines[0].split("serving ", 1)[1].strip()
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        self.assertIn("demo", lines[1])
+        self.assertEqual(lines[2:4], ["MIDI tracks: 3\n", "WAV stems: 0\n"])
+        self.assertEqual(lines[4], "Press Ctrl+C to stop.\n")
+        with urllib.request.urlopen(url + "api/health", timeout=10) as response:
+            self.assertEqual(json.loads(response.read()), {"ok": True, "version": "0.2.0-dev", "demo": True})
+        process.terminate()
+        self.assertEqual(process.wait(10), 0)
+
+    def test_serve_session_and_host_note(self):
+        from music_lab.cli import serve_summary
+        from music_lab.session import LocalSession, create_demo_session
+
+        create_demo_session(self.root)
+        process, lines = self.serve("--session", self.root)
+        self.assertIn(str(self.root.resolve()), lines[1])
+        process.terminate()
+        session = LocalSession(self.root)
+        for host, noted in (("127.0.0.1", False), ("localhost", False), ("::1", False), ("0.0.0.0", True)):
+            with self.subTest(host=host):
+                summary = serve_summary("http://x/", session, host)
+                self.assertEqual(any("HTTPS" in line for line in summary), noted)
+
+    def test_serve_arguments(self):
+        for args in (["--demo", "--session", self.root], [], ["--demo", "--port", "70000"], ["--demo", "--port", "x"]):
+            with self.subTest(args=args):
+                self.cli("serve", *args, expected=2)
+        self.cli("serve", "--session", self.root / "missing", expected=1)
+
+    def test_bake_wav_from_session(self):
+        from music_lab.session import create_demo_session
+
+        create_demo_session(self.root)
+        summary = json.loads(self.cli("bake-wav", "--session", self.root, "--sample-rate", "8000").stdout)
+        self.assertTrue((self.root / "renders" / summary["filename"]).is_file())
+        self.assertEqual((summary["sample_rate"], summary["channels"]), (8000, 2))
+        output = self.root / "out" / "mix.wav"
+        output.parent.mkdir()
+        summary = json.loads(
+            self.cli("bake-wav", "--session", self.root, "--output", output, "--sample-rate", "8000").stdout
+        )
+        self.assertEqual(summary["output"], str(output))
+        self.assertRegex(summary["sha256"], r"^[0-9a-f]{64}$")
+        self.assertTrue(output.read_bytes().startswith(b"RIFF"))
+        (self.root / "Pad.wav").write_bytes(output.read_bytes())
+        for args in (
+            ["--output", self.root / "Pad.wav"],
+            ["--output", self.root / "x.mid"],
+            ["--log", self.root / "edits.jsonl"],
+        ):
+            with self.subTest(args=args):
+                self.cli("bake-wav", "--session", self.root, *args, expected=1)
+        self.cli("bake-wav", "--session", self.root, "--sample-rate", "100", expected=2)
+
+    def test_bake_wav_from_input_and_log(self):
+        from music_lab.edit_log import NoteEvent
+        from music_lab.midi_io import MidiDocument, write_midi
+
+        source = self.root / "source.mid"
+        write_midi(source, MidiDocument(ppq=480, notes=(NoteEvent("a", 60, 0, 480, 90, 0, "Keys"),)))
+        log = self.root / "edits.jsonl"
+        span = {"fx_id": "s", "effect": "mel_stutter", "group": "melodic", "scope": "group",
+                "start_tick": 0, "end_tick": 480, "seed": 1}
+        log.write_text(json.dumps({"op": "add_fx_span", "fx_span": span}) + "\n", encoding="utf-8")
+        output = self.root / "mix.wav"
+        args = ["bake-wav", "--input", source, "--log", log, "--output", output, "--sample-rate", "8000"]
+        first = json.loads(self.cli(*args).stdout)
+        second = json.loads(self.cli(*args).stdout)
+        self.assertEqual(first, second)
+        self.assertEqual(first["fx_spans"], 1)
+        self.assertEqual(json.loads(self.cli("bake-wav", "--log", log, "--output", output, "--sample-rate", "8000").stdout)["fx_spans"], 1)
+        for extra in (
+            ["--input", source, "--output", source],
+            ["--output", output],
+            ["--input", source],
+        ):
+            with self.subTest(extra=extra):
+                self.cli("bake-wav", *extra, expected=1)

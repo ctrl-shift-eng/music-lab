@@ -1,0 +1,351 @@
+"""The local Music Lab HTTP API and static workbench server.
+
+It binds to 127.0.0.1 by default. Every error is a JSON object with an
+"error" field and never a stack trace.
+"""
+
+import json
+import mimetypes
+import shutil
+import socket
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from .edit_log import EditOp
+from .fx_spec import SPEC
+from .session import DigestConflict, LocalSession
+from .wav_render import DEFAULT_SAMPLE_RATE
+
+API_VERSION = "0.2.0-dev"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+MAX_BODY_BYTES = 2 * 1024 * 1024
+WEB_ROOT = Path(__file__).resolve().parent / "web"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".mid": "audio/midi",
+    ".wav": "audio/wav",
+}
+
+
+_ROUTES = (
+    ("/api/health", "GET", "_health"),
+    ("/api/spec", "GET", "_spec"),
+    ("/api/session", "GET", "_session"),
+    ("/api/stems/", "GET", "_stem"),
+    ("/api/renders/", "GET", "_render"),
+    ("/api/ops", "POST", "_ops"),
+    ("/api/groups", "POST", "_groups"),
+    ("/api/bake/midi", "POST", "_bake_midi"),
+    ("/api/bake/wav", "POST", "_bake_wav"),
+)
+
+
+class ApiError(Exception):
+    def __init__(self, status: HTTPStatus, message: str, **extra: object) -> None:
+        super().__init__(message)
+        self.status = status
+        self.extra = extra
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return data
+
+
+def is_loopback(host: str) -> bool:
+    return host.strip("[]") in LOOPBACK_HOSTS
+
+
+def _host_name(header: str) -> str:
+    """The host part of a Host header, without the port."""
+    if header.startswith("["):
+        return header[1 : header.find("]")] if "]" in header else header
+    return header.rsplit(":", 1)[0] if header.count(":") == 1 else header
+
+
+class MusicLabServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(
+        self, session: LocalSession, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+        *, quiet: bool = False, web_root: Path = WEB_ROOT,
+    ) -> None:
+        if ":" in host:
+            self.address_family = socket.AF_INET6
+        super().__init__((host, port), MusicLabHandler)
+        self.session = session
+        self.lock = threading.RLock()
+        self.quiet = quiet
+        self.web_root = web_root.resolve()
+        self.bind_host = host
+
+    @property
+    def port(self) -> int:
+        return self.server_address[1]
+
+    @property
+    def url(self) -> str:
+        host = f"[{self.bind_host}]" if ":" in self.bind_host else self.bind_host
+        return f"http://{host}:{self.port}/"
+
+
+class MusicLabHandler(BaseHTTPRequestHandler):
+    server: MusicLabServer
+    server_version = "MusicLab/" + API_VERSION
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    # Plumbing.
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        if not self.server.quiet:
+            super().log_message(format, *args)
+
+    def _headers(self, status: HTTPStatus, content_type: str, length: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+
+    def _json(self, status: HTTPStatus, data: object) -> None:
+        body = json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        self._headers(status, "application/json; charset=utf-8", len(body))
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _file(self, path: Path, content_type: str, disposition: str | None = None) -> None:
+        with path.open("rb") as source:
+            size = path.stat().st_size
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
+            self.end_headers()
+            shutil.copyfileobj(source, self.wfile, 1 << 16)
+
+    def _error(self, status: HTTPStatus, message: str, **extra: object) -> None:
+        self._json(status, {"error": message, **extra})
+
+    def _dispatch(self) -> None:
+        try:
+            self._check_host()
+            self._route(urlsplit(self.path).path)
+        except ApiError as exc:
+            if self.command != "GET":
+                self.close_connection = True  # The body may be unread.
+            self._error(exc.status, str(exc), **exc.extra)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception:  # noqa: BLE001 - never leak a stack trace to a client.
+            self.close_connection = True
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal error")
+
+    def _route(self, path: str) -> None:
+        matched = [
+            (prefix, method, name)
+            for prefix, method, name in _ROUTES
+            if path == prefix or (prefix.endswith("/") and path.startswith(prefix) and path != prefix)
+        ]
+        for prefix, method, name in matched:
+            if method == self.command:
+                getattr(self, name)(path[len(prefix) :] if prefix.endswith("/") else "")
+                return
+        if matched:
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+        if path == "/api" or path.startswith("/api/"):
+            raise ApiError(HTTPStatus.NOT_FOUND, "not found")
+        if self.command != "GET":
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+        self._static(path)
+
+    def _check_host(self) -> None:
+        """Refuse other host names on a loopback server (DNS rebinding)."""
+        if not is_loopback(self.server.bind_host):
+            return
+        header = self.headers.get("Host", "")
+        if not is_loopback(_host_name(header)):
+            raise ApiError(HTTPStatus.FORBIDDEN, "host not allowed")
+
+    def _body(self) -> dict[str, object]:
+        kind = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        length_text = self.headers.get("Content-Length")
+        if length_text is None:
+            self.close_connection = True
+            raise ApiError(HTTPStatus.LENGTH_REQUIRED, "Content-Length required")
+        try:
+            length = int(length_text)
+        except ValueError:
+            self.close_connection = True
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from None
+        if length < 0:
+            self.close_connection = True
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True
+            raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request body too large")
+        raw = self.rfile.read(length)
+        if kind != "application/json":
+            raise ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "use Content-Type: application/json")
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        except (UnicodeDecodeError, ValueError):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid JSON") from None
+        if not isinstance(data, dict):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "expected a JSON object")
+        return data
+
+    # Methods.
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch()
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = do_GET  # noqa: N815
+
+    # GET handlers.
+
+    def _health(self, _: str) -> None:
+        self._json(HTTPStatus.OK, {"ok": True, "version": API_VERSION, "demo": self.server.session.demo})
+
+    def _spec(self, _: str) -> None:
+        self._json(HTTPStatus.OK, SPEC)
+
+    def _session(self, _: str) -> None:
+        with self.server.lock:
+            self._json(HTTPStatus.OK, self.server.session.manifest())
+
+    def _stem(self, stem_id: str) -> None:
+        try:
+            path = self.server.session.stem_file(unquote(stem_id))
+        except KeyError:
+            raise ApiError(HTTPStatus.NOT_FOUND, "unknown stem") from None
+        self._file(path, "audio/wav")
+
+    def _render(self, name: str) -> None:
+        filename = unquote(name)
+        if "/" in filename or "\\" in filename:
+            raise ApiError(HTTPStatus.NOT_FOUND, "unknown render")
+        with self.server.lock:
+            try:
+                path = self.server.session.render_file(filename)
+            except KeyError:
+                raise ApiError(HTTPStatus.NOT_FOUND, "unknown render") from None
+        disposition = f'attachment; filename="{path.name}"'
+        self._file(path, _TYPES[path.suffix], disposition)
+
+    def _static(self, path: str) -> None:
+        root = self.server.web_root
+        relative = unquote(path).lstrip("/") or "index.html"
+        parts = relative.split("/")
+        if (
+            "\\" in relative
+            or "\x00" in relative
+            or any(part in ("", ".", "..") or part.startswith(".") for part in parts)
+        ):
+            raise ApiError(HTTPStatus.NOT_FOUND, "not found")
+        target = root.joinpath(*parts)
+        if target.is_dir():
+            target = target / "index.html"
+        try:
+            resolved = target.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise ApiError(HTTPStatus.NOT_FOUND, "not found") from None
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            raise ApiError(HTTPStatus.NOT_FOUND, "not found")
+        content_type = _TYPES.get(resolved.suffix) or (
+            mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+        )
+        self._file(resolved, content_type)
+
+    # POST handlers.
+
+    def _ops(self, _: str) -> None:
+        body = self._body()
+        if "ops" in body and "op" in body:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "send ops or op, not both")
+        ops = body.get("ops", [body["op"]] if "op" in body else None)
+        if not isinstance(ops, list) or not ops:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "expected a non-empty ops list")
+        expected = body.get("expected_digest")
+        if expected is not None and not isinstance(expected, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "expected_digest must be a string")
+        try:
+            parsed = [EditOp.from_dict(op) for op in ops]
+        except (ValueError, TypeError) as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"invalid op: {exc}") from None
+        with self.server.lock:
+            try:
+                state = self.server.session.apply_ops(parsed, expected)
+            except DigestConflict as exc:
+                raise ApiError(
+                    HTTPStatus.CONFLICT, "state digest mismatch", state_digest=exc.current
+                ) from None
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"invalid op: {exc}") from None
+        self._json(HTTPStatus.OK, state)
+
+    def _groups(self, _: str) -> None:
+        body = self._body()
+        unknown = set(body) - {"track_groups", "stem_groups"}
+        if unknown:
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"unknown field: {sorted(unknown)[0]}")
+        with self.server.lock:
+            try:
+                result = self.server.session.set_groups(
+                    body.get("track_groups", {}), body.get("stem_groups", {})
+                )
+            except (ValueError, TypeError) as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        self._json(HTTPStatus.OK, result)
+
+    def _name(self, body: dict[str, object]) -> str | None:
+        name = body.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "name must be a string")
+        return name
+
+    def _bake_midi(self, _: str) -> None:
+        body = self._body()
+        with self.server.lock:
+            try:
+                result = self.server.session.bake_midi(self._name(body))
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        self._json(HTTPStatus.OK, result)
+
+    def _bake_wav(self, _: str) -> None:
+        body = self._body()
+        rate = body.get("sample_rate", DEFAULT_SAMPLE_RATE)
+        with self.server.lock:
+            try:
+                result = self.server.session.bake_wav(self._name(body), rate)  # type: ignore[arg-type]
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        self._json(HTTPStatus.OK, result)
+
+
+def make_server(
+    session: LocalSession, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *, quiet: bool = False
+) -> MusicLabServer:
+    return MusicLabServer(session, host, port, quiet=quiet)

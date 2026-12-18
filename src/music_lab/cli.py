@@ -2,16 +2,21 @@
 
 import argparse
 import json
+import signal
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .edit_log import apply_ops_full, load_ops, state_digest
 from .fx_spec import GROUPS
 from .midi_io import MidiDocument, read_midi, tempo_from_bpm, write_midi
 from .provenance import run_self_test, scan_repository
 from .punch_fx import evaluate_punch_fx, infer_track_groups
+from .server import API_VERSION, DEFAULT_HOST, DEFAULT_PORT, is_loopback, make_server
+from .session import LocalSession, create_demo_session
+from .wav_render import DEFAULT_SAMPLE_RATE, check_sample_rate, render_mix, render_wav
 
 
 def _group_option(text: str) -> tuple[str, str]:
@@ -19,6 +24,108 @@ def _group_option(text: str) -> tuple[str, str]:
     if not separator or not track.strip() or group not in GROUPS:
         raise argparse.ArgumentTypeError("expected Track=percussion or Track=melodic")
     return track, group
+
+
+def _port(text: str) -> int:
+    try:
+        port = int(text)
+    except ValueError:
+        port = -1
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("expected a port from 0 to 65535")
+    return port
+
+
+def _sample_rate(text: str) -> int:
+    try:
+        return check_sample_rate(int(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _stop(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+def serve_summary(url: str, session: LocalSession, host: str) -> list[str]:
+    where = "demo (temporary directory, removed on exit)" if session.demo else str(session.root)
+    lines = [
+        f"Music Lab {API_VERSION} serving {url}",
+        f"Session: {where}",
+        f"MIDI tracks: {len(session.source_tracks)}",
+        f"WAV stems: {len(session.stems)}",
+    ]
+    if not is_loopback(host):
+        lines.append(
+            "Note: browsers allow AudioWorklet and Web MIDI only on secure origins. "
+            "Serve this host over HTTPS, or open the workbench through localhost."
+        )
+    return lines + ["Press Ctrl+C to stop."]
+
+
+def _serve(args: argparse.Namespace) -> int:
+    with TemporaryDirectory(prefix="music-lab-demo-") as temporary:
+        root = create_demo_session(temporary) if args.demo else args.session
+        session = LocalSession(root, demo=args.demo)
+        server = make_server(session, args.host, args.port, quiet=args.quiet)
+        for line in serve_summary(server.url, session, args.host):
+            print(line)
+        sys.stdout.flush()
+        previous = signal.signal(signal.SIGTERM, _stop)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+            server.server_close()
+    return 0
+
+
+def _bake_wav(args: argparse.Namespace) -> dict[str, object]:
+    if args.output is not None and args.output.suffix.casefold() != ".wav":
+        raise ValueError("output must be a .wav file")
+    if args.session is not None:
+        if args.input or args.log or args.group or args.bpm is not None:
+            raise ValueError("--session takes no --input, --log, --group or --bpm")
+        session = LocalSession(args.session)
+        if args.output is None:
+            return session.bake_wav(None, args.sample_rate)
+        output = args.output.resolve()
+        if any(output == path.resolve() for path in session.source_paths()):
+            raise ValueError("output must not replace a session source file")
+        result, info = session.render(args.sample_rate)
+        return {**render_wav(args.output, result), **info, "output": str(args.output)}
+    if args.output is None:
+        raise ValueError("--output is required without --session")
+    if args.input is None and args.log is None:
+        raise ValueError("use --session, or --input and or --log")
+    source = read_midi(args.input) if args.input else None
+    if source and args.output.resolve() == args.input.resolve():
+        raise ValueError("output must not replace the input MIDI file")
+    ops = load_ops(args.log) if args.log else []
+    base = list(source.notes) if source else []
+    notes, spans = apply_ops_full(base, ops)
+    groups = {**infer_track_groups(notes), **dict(args.group)}
+    ppq = source.ppq if source else 480
+    baked = evaluate_punch_fx(notes, spans, groups, ppq)
+    tempo = source.tempo_us if source and args.bpm is None else tempo_from_bpm(args.bpm or 120.0)
+    result = render_mix(
+        baked,
+        tempo_us=tempo,
+        fx_spans=spans,
+        track_groups=groups,
+        controls=source.controls if source else (),
+        sample_rate=args.sample_rate,
+    )
+    return {
+        **render_wav(args.output, result),
+        "fx_spans": len(spans),
+        "stems": 0,
+        "state_digest": state_digest(notes, spans),
+        "baked_digest": baked.digest,
+        "output": str(args.output),
+    }
 
 
 def _bake(args: argparse.Namespace) -> dict[str, object]:
@@ -79,6 +186,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--group", type=_group_option, action="append", default=[], metavar="TRACK=GROUP",
         help="set a track group: percussion or melodic (repeatable)",
     )
+    serve = commands.add_parser("serve", help="serve a session to the local workbench")
+    source = serve.add_mutually_exclusive_group(required=True)
+    source.add_argument("--session", type=Path, help="session directory (inputs stay read only)")
+    source.add_argument("--demo", action="store_true", help="serve a temporary synthetic demo")
+    serve.add_argument("--host", default=DEFAULT_HOST, help=f"bind address ({DEFAULT_HOST})")
+    serve.add_argument("--port", type=_port, default=DEFAULT_PORT, help=f"port ({DEFAULT_PORT}, 0 picks one)")
+    serve.add_argument("--quiet", action="store_true", help="hide request logs")
+    wav = commands.add_parser("bake-wav", help="render MIDI, stems and Punch-in FX to a stereo WAV")
+    wav.add_argument("--session", type=Path, help="session directory; output defaults to renders/")
+    wav.add_argument("--input", type=Path, help="source MIDI file (read only)")
+    wav.add_argument("--log", type=Path, help="JSONL edit log")
+    wav.add_argument("--output", type=Path, help="WAV file to write")
+    wav.add_argument("--sample-rate", type=_sample_rate, default=DEFAULT_SAMPLE_RATE)
+    wav.add_argument("--bpm", type=float, help="tempo without --session (default: input tempo or 120)")
+    wav.add_argument(
+        "--group", type=_group_option, action="append", default=[], metavar="TRACK=GROUP",
+        help="set a track group without --session (repeatable)",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "check-provenance":
@@ -95,6 +220,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "bake-midi":
             print(json.dumps(_bake(args), sort_keys=True))
             return 0
+        if args.command == "bake-wav":
+            print(json.dumps(_bake_wav(args), sort_keys=True))
+            return 0
+        if args.command == "serve":
+            return _serve(args)
         ops = load_ops(args.path)
         notes, spans = apply_ops_full([], ops)
         if args.command == "validate-log":
