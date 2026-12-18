@@ -278,6 +278,9 @@ export class MusicLabAudioEngine {
     this.timer = null;
     this.synthCursor = 0;
     this.midiCursor = 0;
+    // MIDI channels this engine has sent to: control resets reach them even
+    // when the current lap no longer uses them.
+    this.usedMidiChannels = new Set();
     this.pending = Promise.resolve();
   }
 
@@ -738,7 +741,7 @@ export class MusicLabAudioEngine {
       const channels = this.channelsFor(hold);
       if (channels.length) muteChannels = channels;
     }
-    this.refreshLive({ muteChannels });
+    this.refreshLive({ muteChannels, changeTick: kind === "press" ? hold.pressTick : hold.releaseTick });
   }
 
   /**
@@ -751,9 +754,12 @@ export class MusicLabAudioEngine {
    * revises sounding notes the same way; when the port can clear its
    * queue it is cleared once, a live Mute's channels are silenced after
    * that clear, and queued events are rescheduled. muteChannels are the
-   * MIDI channels a live Mute press silences.
+   * MIDI channels a live Mute press silences. changeTick is the unwrapped
+   * tick of the press or release that caused the refresh: the clock may
+   * have moved on since, and notes the change starts from there on are
+   * still started now.
    */
-  refreshLive({ muteChannels = null } = {}) {
+  refreshLive({ muteChannels = null, changeTick = null } = {}) {
     if (!this.playing) return;
     const now = this.now();
     const tick = this.currentTick(now);
@@ -762,7 +768,7 @@ export class MusicLabAudioEngine {
       this.synthCursor = Math.min(this.synthCursor, tick);
       this.applyControlState(tick, now, "synth");
       this.reconcileVoices(now);
-      this.dispatchStraddling(tick, now, "synth");
+      this.dispatchStraddling(tick, now, "synth", changeTick);
     }
     if (this.midiOut && this.midi) {
       const stamp = this.midiTimestamp(now);
@@ -777,7 +783,7 @@ export class MusicLabAudioEngine {
       if (cleared) {
         this.midiCursor = Math.min(this.midiCursor, tick);
         this.applyControlState(tick, now, "midi");
-        this.dispatchStraddling(tick, now, "midi");
+        this.dispatchStraddling(tick, now, "midi", changeTick);
       }
     }
     this.postedLaps.clear();
@@ -808,15 +814,19 @@ export class MusicLabAudioEngine {
   }
 
   /**
-   * Start now the notes of the current lap that begin in [floor(tick), tick)
-   * and are not sounding: a live change at a fractional tick puts its first
-   * retrigger (or a released Stutter's tail) there, behind the cursor.
+   * Start now the notes of the current lap that begin in
+   * [floor(min(changeTick, tick)), tick) and are not sounding: a live change
+   * at a fractional tick puts its first retrigger (or a released Stutter's
+   * tail) there, behind the cursor, and the clock may have moved past it
+   * (by an audio quantum or more) before the refresh ran.
    */
-  dispatchStraddling(tick, now, target) {
+  dispatchStraddling(tick, now, target, changeTick = null) {
     const { start, end } = this.loop;
     const lap = loopLap(tick, start, end);
-    const position = tick - lap * (end - start);
-    const from = Math.floor(position);
+    const shift = lap * (end - start);
+    const position = tick - shift;
+    const earliest = Number.isFinite(changeTick) ? Math.min(changeTick, tick) : tick;
+    const from = Math.max(start, Math.floor(earliest) - shift);
     if (!(from < position)) return;
     const entry = this.performanceForLap(lap);
     const notes = target === "synth" ? entry.synthNotes : entry.perf.notes;
@@ -866,10 +876,17 @@ export class MusicLabAudioEngine {
     return tracks;
   }
 
-  /** Every MIDI channel a lap's controls or tracks use, ascending. */
+  /**
+   * Every MIDI channel MIDI Out resets for a lap, ascending: the channels
+   * of the source and performed notes, the lap's MIDI controls, and every
+   * channel this engine has sent to. Unlike controlTracks() it never adds
+   * the generated percussion channel unless something uses it.
+   */
   midiChannels(entry) {
-    const channels = new Set(this.controlTracks(entry).values());
-    for (const control of entry.controls) channels.add(control.channel);
+    const channels = new Set(this.usedMidiChannels);
+    for (const note of this.notes ?? []) channels.add(note.channel);
+    for (const note of entry.perf.notes) channels.add(note.channel);
+    for (const control of entry.midiControls) channels.add(control.channel);
     return [...channels].sort((a, b) => a - b);
   }
 
@@ -887,8 +904,8 @@ export class MusicLabAudioEngine {
     const position = tick - lap * (end - start);
     const entry = this.performanceForLap(lap);
     if (target === "midi") {
-      const state = channelStateAt(entry.controls, position);
-      const lapVolume = new Set(entry.controls.filter((c) => controlKey(c) === "volume").map((c) => c.channel));
+      const state = channelStateAt(entry.midiControls, position);
+      const lapVolume = new Set(entry.midiControls.filter((c) => controlKey(c) === "volume").map((c) => c.channel));
       for (const channel of this.midiChannels(entry)) {
         const current = state.get(channel) ?? {};
         for (const key of MIDI_KEYS) {
@@ -920,8 +937,8 @@ export class MusicLabAudioEngine {
     const ending = this.performanceForLap(lap);
     const next = this.performanceForLap(lap + 1);
     if (target === "midi") {
-      const before = channelStateAt(ending.controls, end, { inclusive: false });
-      const after = channelStateAt(next.controls, start);
+      const before = channelStateAt(ending.midiControls, end, { inclusive: false });
+      const after = channelStateAt(next.midiControls, start);
       const channels = new Set([...this.midiChannels(ending), ...this.midiChannels(next)]);
       for (const channel of [...channels].sort((a, b) => a - b)) {
         const was = before.get(channel) ?? {};
@@ -1020,10 +1037,14 @@ export class MusicLabAudioEngine {
       // Fill and groove hits over a percussion WAV stem play on the synth only.
       const overlay = this.fx.evaluateStemOverlayNotes(spans, this.stemGroups ?? {}, this.ppq);
       const synthNotes = overlay.length ? sortNotes([...perf.notes, ...overlay]) : perf.notes;
+      // MIDI Out also lifts CC64 under every Mute (the synth has no pedal).
+      const midiControls = this.muteSustain(controls, spans);
       entry = {
         spans,
         perf,
         controls,
+        midiControls,
+        midiControlTicks: midiControls.map((c) => c.tick),
         synthNotes,
         byId: new Map(synthNotes.map((n) => [n.note_id, n])),
         noteTicks: perf.notes.map((n) => n.start_tick),
@@ -1034,6 +1055,52 @@ export class MusicLabAudioEngine {
       this.cache.set(key, entry);
     }
     return entry;
+  }
+
+  /**
+   * MIDI Out's controls for a lap: controls with CC64 sustain held off over
+   * every Mute span on each MIDI channel the Mute reaches (channelsFor), so
+   * an external synth never sustains a muted note. Source CC64 inside a
+   * Mute is dropped; at the Mute's end the pedal the source holds there
+   * comes back. A stem Mute reaches no channel.
+   */
+  muteSustain(controls, spans) {
+    const windows = new Map();
+    for (const span of spans) {
+      if (this.effects.get(span.effect)?.stem_dsp_mode !== "gain_ramp_silence") continue;
+      if (!(span.end_tick > span.start_tick)) continue;
+      for (const channel of this.channelsFor(span)) {
+        if (!windows.has(channel)) windows.set(channel, []);
+        windows.get(channel).push([span.start_tick, span.end_tick]);
+      }
+    }
+    if (!windows.size) return controls;
+    for (const [channel, list] of windows) {
+      list.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const merged = [];
+      for (const [a, b] of list) {
+        const last = merged.at(-1);
+        if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+        else merged.push([a, b]);
+      }
+      windows.set(channel, merged);
+    }
+    const muted = (control) =>
+      controlKey(control) === "sustain" && (windows.get(control.channel) ?? []).some(([a, b]) => a <= control.tick && control.tick < b);
+    const masks = [];
+    for (const [channel, list] of windows) {
+      for (const [a, b] of list) {
+        masks.push(makeControl("sustain", a, null, channel, 0));
+        let pedal = 0;
+        for (const control of controls) {
+          if (control.tick >= b) break;
+          if (control.channel === channel && controlKey(control) === "sustain") pedal = control.value;
+        }
+        if (pedal !== 0) masks.push(makeControl("sustain", b, null, channel, pedal));
+      }
+    }
+    // Masks go first on a tie, so a source CC64 at a Mute's end still wins.
+    return mergeControls(masks, controls.filter((control) => !muted(control)));
   }
 
   // Scheduling.
@@ -1051,7 +1118,9 @@ export class MusicLabAudioEngine {
       this.midiOut && this.midi ? this.midiCursor : Infinity,
       tick,
     );
-    this.released = this.released.filter((hold) => hold.releaseTick > done);
+    // A released hold stays while a note it generated still sounds (a
+    // Stutter tail), so a later live change never finds that note gone.
+    this.released = this.released.filter((hold) => hold.releaseTick > done || this.holdSounding(hold, now));
     this.emit("playhead", {
       tick: loopPosition(tick, this.loop.start, this.loop.end),
       lap: loopLap(tick, this.loop.start, this.loop.end),
@@ -1059,19 +1128,38 @@ export class MusicLabAudioEngine {
     });
   }
 
+  /** Whether a synth voice or MIDI Out note generated by a live hold still sounds. */
+  holdSounding(hold, now) {
+    const marker = `~live~${hold.fxId}~`;
+    const ours = (id) => typeof id === "string" && id.includes(marker);
+    if (this.synth && typeof this.synth.activeVoices === "function") {
+      if (this.synth.activeVoices(now).some((voice) => ours(voice.note?.note_id))) return true;
+    }
+    if (this.midi) {
+      const stamp = this.midiTimestamp(now);
+      if ((this.midi.sounding ?? []).some((e) => ours(e.noteId) && e.offTime > stamp)) return true;
+    }
+    return false;
+  }
+
   /**
    * The spans that may cut a sound of this lap: its own, plus the next
    * lap's shifted by one loop length, so a Mute at the next lap's start
-   * chokes a release that would ring over the loop end.
+   * chokes a release that would ring over the loop end. Both are clipped
+   * to the loop first: a span outside it never plays, and one already
+   * running at the loop start cuts at the next lap's entry.
    */
   cutSpansFor(entry, lap) {
-    const length = this.loop.end - this.loop.start;
-    const next = this.spansForLap(lap + 1).map((span) => ({
-      ...span,
-      start_tick: span.start_tick + length,
-      end_tick: span.end_tick + length,
-    }));
-    return [...entry.spans, ...next];
+    const { start, end } = this.loop;
+    const length = end - start;
+    const clip = (span, shift) => {
+      const a = Math.max(start, span.start_tick);
+      const b = Math.min(end, span.end_tick);
+      return b > a ? { ...span, start_tick: a + shift, end_tick: b + shift } : null;
+    };
+    const own = entry.spans.map((span) => clip(span, 0)).filter(Boolean);
+    const next = this.spansForLap(lap + 1).map((span) => clip(span, length)).filter(Boolean);
+    return [...own, ...next];
   }
 
   /**
@@ -1083,12 +1171,13 @@ export class MusicLabAudioEngine {
     if (!(to > from)) return from;
     for (const segment of scheduleSegments(from, to, this.loop.start, this.loop.end)) {
       const entry = this.performanceForLap(segment.lap);
-      const { controls } = entry;
       const synth = target === "synth";
+      const controls = synth ? entry.controls : entry.midiControls;
+      const controlTicks = synth ? entry.controlTicks : entry.midiControlTicks;
       const notes = synth ? entry.synthNotes : entry.perf.notes;
       const cutSpans = synth ? this.cutSpansFor(entry, segment.lap) : entry.spans;
       let n = lowerBound(synth ? entry.synthNoteTicks : entry.noteTicks, segment.fromTick);
-      let c = lowerBound(entry.controlTicks, segment.fromTick);
+      let c = lowerBound(controlTicks, segment.fromTick);
       for (;;) {
         const note = n < notes.length && notes[n].start_tick < segment.toTick ? notes[n] : null;
         const control = c < controls.length && controls[c].tick < segment.toTick ? controls[c] : null;
@@ -1118,6 +1207,7 @@ export class MusicLabAudioEngine {
     const duration = durationSec ?? note.duration_tick * this.clock.spt;
     if (target === "midi") {
       if (note.stem_target) return;
+      this.usedMidiChannels.add(note.channel);
       const meta = { noteId: note.note_id, lap, startTick: note.start_tick };
       this.midi.sendNoteOn(note.channel, note.pitch, note.velocity, this.midiTimestamp(time), meta);
       this.midi.sendNoteOff(note.channel, note.pitch, this.midiTimestamp(time + duration));
@@ -1141,6 +1231,7 @@ export class MusicLabAudioEngine {
   dispatchControl(control, time, target) {
     if (target === "midi") {
       const stamp = this.midiTimestamp(time);
+      this.usedMidiChannels.add(control.channel);
       if (control.kind === "pitch_bend") this.midi.sendPitchBend(control.channel, control.value, stamp);
       else this.midi.sendControlChange(control.channel, control.controller, control.value, stamp);
       return;

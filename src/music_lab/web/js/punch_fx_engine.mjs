@@ -264,8 +264,14 @@ export function isStemTarget(track) {
  */
 export const MIDI_TARGET_PREFIX = "midi:";
 
+const ESCAPED_MIDI_TARGETS = Object.freeze([MIDI_TARGET_PREFIX + STEM_TARGET_PREFIX, MIDI_TARGET_PREFIX + MIDI_TARGET_PREFIX]);
+
+/**
+ * True for an escaped "midi:stem:<x>" or "midi:midi:<x>" target only, so a
+ * bare legacy target "midi:Lead" still names the MIDI track "midi:Lead".
+ */
 export function isMidiTarget(track) {
-  return typeof track === "string" && track.startsWith(MIDI_TARGET_PREFIX);
+  return typeof track === "string" && ESCAPED_MIDI_TARGETS.some((prefix) => track.startsWith(prefix));
 }
 
 export function encodeMidiTarget(track) {

@@ -25,13 +25,13 @@ from .atomic_io import replace_bytes
 from .edit_log import FxSpan, NoteEvent, span_order_key
 from .fx_spec import EFFECTS
 from .punch_fx import (
+    MIDI_TARGET_PREFIX,
     STEM_TARGET_PREFIX,
     BakedPerformance,
     ControlEvent,
     decode_midi_target,
     default_track_group,
     evaluate_stem_overlay_notes,
-    is_midi_target,
     is_stem_target,
     mulberry32,
 )
@@ -646,7 +646,9 @@ class StemAudio:
             return False
         if span.scope == "group":
             return True
-        if is_midi_target(span.track):
+        # Any "midi:" target means a MIDI track: an escaped one, or a legacy
+        # bare track literally named "midi:<x>".
+        if isinstance(span.track, str) and span.track.startswith(MIDI_TARGET_PREFIX):
             return False
         if is_stem_target(span.track):
             return span.track == STEM_TARGET_PREFIX + self.stem_id

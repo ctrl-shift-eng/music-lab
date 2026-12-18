@@ -27,8 +27,10 @@ GENERATED_TRACK = _TRACK_RULES["generated_percussion_track"]
 STEM_TARGET_PREFIX = "stem:"
 # A MIDI track whose own name starts with "stem:" or "midi:" is targeted as
 # "midi:<name>", so it never reads as a stem. Other MIDI tracks keep their
-# bare name, so older logs stay valid.
+# bare name, so older logs stay valid. Only those two escaped forms decode:
+# a bare legacy target "midi:Lead" still names the MIDI track "midi:Lead".
 MIDI_TARGET_PREFIX = "midi:"
+_ESCAPED_MIDI_TARGETS = (MIDI_TARGET_PREFIX + STEM_TARGET_PREFIX, MIDI_TARGET_PREFIX + MIDI_TARGET_PREFIX)
 
 
 def is_stem_target(track: str | None) -> bool:
@@ -36,8 +38,8 @@ def is_stem_target(track: str | None) -> bool:
 
 
 def is_midi_target(track: str | None) -> bool:
-    """True for an explicit "midi:<name>" target."""
-    return isinstance(track, str) and track.startswith(MIDI_TARGET_PREFIX)
+    """True for an escaped "midi:stem:<x>" or "midi:midi:<x>" target (encode_midi_target)."""
+    return isinstance(track, str) and track.startswith(_ESCAPED_MIDI_TARGETS)
 
 
 def encode_midi_target(track: str) -> str:

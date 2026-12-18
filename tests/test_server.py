@@ -444,6 +444,21 @@ class HostOriginAndHeadTests(unittest.TestCase):
             with self.subTest(origin=origin):
                 self.assertEqual(self.request(server, "POST", "/api/ops", origin=origin, body=op)[0].status, 400)
 
+    def test_portless_allow_host_localhost_keeps_the_server_port(self):
+        """Round 3 C29: --allow-host localhost never opens port 80 to localhost."""
+        server = self.start(allowed_hosts=["localhost", "127.0.0.1:9010"])
+        other = 9011 if server.port != 9011 else 9012
+        for origin in ("http://localhost", "https://localhost", "http://127.0.0.1", f"http://localhost:{other}"):
+            with self.subTest(origin=origin):
+                self.assertFalse(server.origin_allowed(origin))
+        for origin in (f"http://localhost:{server.port}", f"http://127.0.0.1:{server.port}", "http://127.0.0.1:9010"):
+            with self.subTest(origin=origin):
+                self.assertTrue(server.origin_allowed(origin))
+        op = {"op": {"op": "delete_fx_span", "fx_id": "missing"}}
+        response, payload = self.request(server, "POST", "/api/ops", origin="http://localhost", body=op)
+        self.assertEqual((response.status, json.loads(payload)), (403, {"error": "origin not allowed"}))
+        self.assertEqual(self.request(server, "POST", "/api/ops", origin=f"http://localhost:{server.port}", body=op)[0].status, 400)
+
     def test_wildcard_bind_prints_a_reachable_url(self):
         """C28: 0.0.0.0 and :: print a loopback URL that passes the Host check."""
         server = self.start("0.0.0.0")

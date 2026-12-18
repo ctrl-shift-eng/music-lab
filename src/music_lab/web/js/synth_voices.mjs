@@ -10,6 +10,7 @@
 // Web Audio dependency and are unit tested in Node. SynthVoices builds the
 // node graph on any AudioContext-like object.
 
+import { decodeMidiTarget } from "./punch_fx_engine.mjs";
 import { LIMIT_HEADROOM, meterState, peakOf, softLimitCurve, toDbfs } from "./stem_dsp_kernel.mjs";
 
 export const MIDI_BUS_GAIN = 0.5;
@@ -184,7 +185,7 @@ export function midiFrequency(pitch) {
 /**
  * Whether span reaches a note's sound, like wav_render._targets. A stem
  * overlay hit (note.stem_target set) answers to its own stem target and the
- * group; a MIDI note to its track, named bare or as "midi:<name>".
+ * group; a MIDI note to its track, named bare or escaped (decodeMidiTarget).
  */
 export function spanTargetsNote(span, note, group) {
   if (span.group !== group) return false;
@@ -192,7 +193,7 @@ export function spanTargetsNote(span, note, group) {
   const track = String(span.track);
   if (note.stem_target) return track === note.stem_target;
   if (track.startsWith("stem:")) return false;
-  return (track.startsWith("midi:") ? track.slice(5) : track) === note.track;
+  return decodeMidiTarget(track) === note.track;
 }
 
 /**
@@ -331,6 +332,9 @@ export class SynthVoices {
       melodic: new Bus(ctx, "melodic", this.master),
     };
     this.strips = new Map();
+    // Stem overlay hits get a neutral strip per bus, kept apart from the
+    // MIDI track strips: no MIDI automation reaches them, as offline.
+    this.overlayStrips = new Map();
     this.voices = new Set();
     this.shots = new Map();
     const real = new Float32Array(PARTIALS.length + 1);
@@ -353,6 +357,17 @@ export class SynthVoices {
     return this.strips.get(key);
   }
 
+  /**
+   * The neutral strip stem overlay hits (note.stem_target) play through:
+   * unity level, centre pan, no bend, like wav_render's neutral curves. It
+   * is not in this.strips, so a MIDI track named "stem:<id>" never shares
+   * it and controlTracks() never lists it.
+   */
+  overlayStrip(group) {
+    if (!this.overlayStrips.has(group)) this.overlayStrips.set(group, new TrackStrip(this.ctx, this.buses[group]));
+    return this.overlayStrips.get(group);
+  }
+
   shot(pitch) {
     if (!this.shots.has(pitch)) {
       const rate = this.ctx.sampleRate;
@@ -372,7 +387,7 @@ export class SynthVoices {
    * voice with the loop lap it belongs to, for live re-evaluation.
    */
   scheduleNote(note, when, durationSec, group, { cutSeconds = Infinity, lap = null } = {}) {
-    const strip = this.strip(note.track, group);
+    const strip = note.stem_target ? this.overlayStrip(group) : this.strip(note.track, group);
     const drum = note.channel === PERCUSSION_CHANNEL || group === "percussion";
     if (!drum && !(cutSeconds > 0)) return null;
     const env = this.ctx.createGain();

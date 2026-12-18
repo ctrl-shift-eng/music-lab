@@ -141,8 +141,10 @@ bit. `scripts/gen_punch_fx_golden.py` regenerates the vectors.
   WAV stem. A bare track name reaches a stem of the same name only when no
   MIDI track has that name, so a MIDI `Bass` and a WAV `Bass` stay apart.
   A MIDI track whose own name starts with `stem:` or `midi:` is targeted as
-  `midi:<name>`, which never reaches a stem. Track-scope generators run only
-  when the span's group matches the track's group.
+  `midi:<name>`, which never reaches a stem. Only those escaped forms
+  (`midi:stem:` and `midi:midi:`) decode, so an older bare target
+  `midi:Lead` still names the MIDI track `midi:Lead`. Track-scope
+  generators run only when the span's group matches the track's group.
 - **Stem overlays.** A track-scope Kick-snare fill or Hat groove on a
   percussion stem adds no MIDI notes. The same generators make drum hits
   that the synth plays over the stem, offline and live, never on MIDI Out.

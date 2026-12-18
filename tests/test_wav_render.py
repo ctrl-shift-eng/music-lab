@@ -498,6 +498,34 @@ class CouncilRoundTwoRenderTests(unittest.TestCase):
         baked = evaluate_punch_fx(notes, [fill], None, 480)
         self.assertTrue(any(n.track == "stem:drums" for n in baked.notes))
 
+    def test_legacy_bare_midi_prefixed_track_is_not_redirected(self):  # Round 3 C25
+        from music_lab.punch_fx import decode_midi_target, encode_midi_target, is_midi_target
+        from music_lab.wav_render import _targets
+
+        for name in ("Lead", "stem:bass", "midi:Lead", "midi:stem:x"):
+            with self.subTest(name=name):
+                self.assertEqual(decode_midi_target(encode_midi_target(name)), name)
+        self.assertEqual(encode_midi_target("midi:Lead"), "midi:midi:Lead")
+        self.assertEqual(decode_midi_target("midi:Lead"), "midi:Lead")
+        self.assertFalse(is_midi_target("midi:Lead"))
+        self.assertTrue(is_midi_target("midi:midi:Lead"))
+        notes = [
+            NoteEvent("a", 60, 0, 1800, 100, 0, "midi:Lead"),
+            NoteEvent("b", 64, 0, 1800, 100, 1, "Lead"),
+        ]
+        lengths = lambda baked: {n.track: n.duration_tick for n in baked.notes}  # noqa: E731
+        for target in ("midi:Lead", "midi:midi:Lead"):
+            with self.subTest(target=target):
+                mute = span("mel_mute", 960, 1920, "track", target)
+                self.assertEqual(lengths(evaluate_punch_fx(notes, [mute], None, 480)), {"midi:Lead": 960, "Lead": 1800})
+                self.assertTrue(_targets(mute, "midi:Lead", "melodic"))
+                self.assertFalse(_targets(mute, "Lead", "melodic"))
+        mute = span("mel_mute", 960, 1920, "track", "Lead")
+        self.assertEqual(lengths(evaluate_punch_fx(notes, [mute], None, 480)), {"midi:Lead": 1800, "Lead": 960})
+        tone = sine(TIMING.sample(1920), 330.0, 0.3)
+        wav = StemAudio("Lead", "Lead", "melodic", tone, tone)
+        self.assertFalse(wav.targeted_by(span("mel_mute", 960, 1920, "track", "midi:Lead")))
+
 
 if __name__ == "__main__":
     unittest.main()

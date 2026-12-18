@@ -210,7 +210,8 @@ class MusicLabServer(ThreadingHTTPServer):
     def origin_allowed(self, origin: str) -> bool:
         """True when a mutation's Origin names this server.
 
-        A loopback or bind-address Origin must use this server's port. An
+        A loopback or bind-address Origin must use this server's port, or a
+        port an --allow-host entry names for it explicitly. Any other
         --allow-host name with a port must match it exactly; without one,
         the standard ports (80, 443) and this server's port are allowed.
         """
@@ -224,13 +225,17 @@ class MusicLabServer(ThreadingHTTPServer):
         host = _normal_host(name)
         if port is None:
             port = 443 if parts.scheme == "https" else 80
+        ports = self.origin_ports.get(host)
+        if host in self.local_hosts:
+            # A loopback or bind name keeps this server's port: a portless
+            # --allow-host localhost never opens port 80 or 443 to it.
+            return port == self.port or (ports is not None and port in ports)
         if host in self.origin_ports:
-            ports = self.origin_ports[host]
             if ports is None and port in (80, 443, self.port):
                 return True
             if ports is not None and port in ports:
                 return True
-        return host in self.local_hosts and port == self.port
+        return False
 
 
 class MusicLabHandler(BaseHTTPRequestHandler):
