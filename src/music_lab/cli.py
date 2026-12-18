@@ -14,7 +14,16 @@ from .fx_spec import GROUPS
 from .midi_io import MidiDocument, read_midi, tempo_from_bpm, write_midi
 from .provenance import run_self_test, scan_repository
 from .punch_fx import evaluate_punch_fx, infer_track_groups
-from .server import API_VERSION, DEFAULT_HOST, DEFAULT_PORT, is_loopback, make_server
+from .server import (
+    API_VERSION,
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    KIT_DIR_ENV,
+    is_loopback,
+    kit_available,
+    make_server,
+    resolve_kit_root,
+)
 from .session import LocalSession, create_demo_session
 from .wav_render import DEFAULT_SAMPLE_RATE, check_sample_rate, render_mix, render_wav
 
@@ -47,7 +56,9 @@ def _stop(signum: int, frame: object) -> None:
     raise KeyboardInterrupt
 
 
-def serve_summary(url: str, session: LocalSession, host: str) -> list[str]:
+def serve_summary(
+    url: str, session: LocalSession, host: str, kit_root: Path | None = None
+) -> list[str]:
     where = "demo (temporary directory, removed on exit)" if session.demo else str(session.root)
     lines = [
         f"Music Lab {API_VERSION} serving {url}",
@@ -60,6 +71,11 @@ def serve_summary(url: str, session: LocalSession, host: str) -> list[str]:
             "Note: browsers allow AudioWorklet and Web MIDI only on secure origins. "
             "Serve this host over HTTPS, or open the workbench through localhost."
         )
+    if kit_root is not None and not kit_available(kit_root):
+        lines.append(
+            f"Note: no CSE Kit at {kit_root}, so the workbench has no styles. "
+            f"Run from a checkout, or set --kit-dir or {KIT_DIR_ENV} to a vendor/cse-kit directory."
+        )
     return lines + ["Press Ctrl+C to stop."]
 
 
@@ -67,8 +83,10 @@ def _serve(args: argparse.Namespace) -> int:
     with TemporaryDirectory(prefix="music-lab-demo-") as temporary:
         root = create_demo_session(temporary) if args.demo else args.session
         session = LocalSession(root, demo=args.demo)
-        server = make_server(session, args.host, args.port, quiet=args.quiet)
-        for line in serve_summary(server.url, session, args.host):
+        server = make_server(
+            session, args.host, args.port, quiet=args.quiet, kit_root=resolve_kit_root(args.kit_dir)
+        )
+        for line in serve_summary(server.url, session, args.host, server.kit_root):
             print(line)
         sys.stdout.flush()
         previous = signal.signal(signal.SIGTERM, _stop)
@@ -193,6 +211,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--host", default=DEFAULT_HOST, help=f"bind address ({DEFAULT_HOST})")
     serve.add_argument("--port", type=_port, default=DEFAULT_PORT, help=f"port ({DEFAULT_PORT}, 0 picks one)")
     serve.add_argument("--quiet", action="store_true", help="hide request logs")
+    serve.add_argument(
+        "--kit-dir", type=Path,
+        help=f"CSE Kit directory (default: ${KIT_DIR_ENV}, else the checkout's vendor/cse-kit)",
+    )
     wav = commands.add_parser("bake-wav", help="render MIDI, stems and Punch-in FX to a stereo WAV")
     wav.add_argument("--session", type=Path, help="session directory; output defaults to renders/")
     wav.add_argument("--input", type=Path, help="source MIDI file (read only)")

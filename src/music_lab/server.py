@@ -6,10 +6,12 @@ It binds to 127.0.0.1 by default. Every error is a JSON object with an
 
 import json
 import mimetypes
+import os
 import shutil
 import socket
 import sys
 import threading
+from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,6 +29,7 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 # The pinned CSE Kit lives at the repository root, beside src/.
 KIT_ROOT = Path(__file__).resolve().parents[2] / "vendor" / "cse-kit"
+KIT_DIR_ENV = "MUSIC_LAB_KIT_DIR"
 KIT_PREFIX = "/vendor/cse-kit/"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TYPES = {
@@ -76,6 +79,21 @@ def is_loopback(host: str) -> bool:
     return host.strip("[]") in LOOPBACK_HOSTS
 
 
+def resolve_kit_root(
+    override: str | Path | None = None, environ: Mapping[str, str] | None = None
+) -> Path:
+    """The CSE Kit directory: the override, then MUSIC_LAB_KIT_DIR, then the checkout's kit."""
+    if override is not None and str(override).strip():
+        return Path(override).expanduser()
+    value = (os.environ if environ is None else environ).get(KIT_DIR_ENV, "").strip()
+    return Path(value).expanduser() if value else KIT_ROOT
+
+
+def kit_available(root: Path) -> bool:
+    """True when root holds the kit stylesheet the workbench loads."""
+    return (root / "css" / "cse-kit.css").is_file()
+
+
 def _host_name(header: str) -> str:
     """The host part of a Host header, without the port."""
     if header.startswith("["):
@@ -89,7 +107,7 @@ class MusicLabServer(ThreadingHTTPServer):
 
     def __init__(
         self, session: LocalSession, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-        *, quiet: bool = False, web_root: Path = WEB_ROOT, kit_root: Path = KIT_ROOT,
+        *, quiet: bool = False, web_root: Path = WEB_ROOT, kit_root: Path | None = None,
     ) -> None:
         if ":" in host:
             self.address_family = socket.AF_INET6
@@ -98,7 +116,7 @@ class MusicLabServer(ThreadingHTTPServer):
         self.lock = threading.RLock()
         self.quiet = quiet
         self.web_root = web_root.resolve()
-        self.kit_root = kit_root.resolve()
+        self.kit_root = (resolve_kit_root() if kit_root is None else kit_root).resolve()
         self.bind_host = host
 
     def handle_error(self, request: object, client_address: object) -> None:
@@ -363,6 +381,12 @@ class MusicLabHandler(BaseHTTPRequestHandler):
 
 
 def make_server(
-    session: LocalSession, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *, quiet: bool = False
+    session: LocalSession,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    quiet: bool = False,
+    kit_root: Path | None = None,
 ) -> MusicLabServer:
-    return MusicLabServer(session, host, port, quiet=quiet)
+    """A server for session. kit_root defaults to resolve_kit_root()."""
+    return MusicLabServer(session, host, port, quiet=quiet, kit_root=kit_root)

@@ -202,12 +202,18 @@ class ServeAndBakeWavTests(unittest.TestCase):
             with self.subTest(host=host):
                 summary = serve_summary("http://x/", session, host)
                 self.assertEqual(any("HTTPS" in line for line in summary), noted)
+        from music_lab.server import KIT_ROOT
+
+        self.assertFalse(any("CSE Kit" in line for line in serve_summary("http://x/", session, "127.0.0.1", KIT_ROOT)))
+        missing = serve_summary("http://x/", session, "127.0.0.1", self.root / "no-kit")
+        self.assertTrue(any("MUSIC_LAB_KIT_DIR" in line for line in missing))
 
     def test_serve_arguments(self):
         for args in (["--demo", "--session", self.root], [], ["--demo", "--port", "70000"], ["--demo", "--port", "x"]):
             with self.subTest(args=args):
                 self.cli("serve", *args, expected=2)
         self.cli("serve", "--session", self.root / "missing", expected=1)
+        self.assertIn("--kit-dir", self.cli("serve", "--help").stdout)
 
     def test_bake_wav_from_session(self):
         from music_lab.session import create_demo_session

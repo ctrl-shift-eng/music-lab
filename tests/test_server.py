@@ -8,7 +8,15 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from music_lab.server import KIT_ROOT, MAX_BODY_BYTES, WEB_ROOT, make_server
+from music_lab.server import (
+    KIT_DIR_ENV,
+    KIT_ROOT,
+    MAX_BODY_BYTES,
+    WEB_ROOT,
+    kit_available,
+    make_server,
+    resolve_kit_root,
+)
 from music_lab.session import LocalSession, create_demo_session
 
 from synthetic_wav import wav_bytes
@@ -272,6 +280,54 @@ class StaticContainmentTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(5)
+
+
+class KitDirTests(unittest.TestCase):
+    def test_resolve_kit_root_precedence(self):
+        self.assertEqual(KIT_DIR_ENV, "MUSIC_LAB_KIT_DIR")
+        self.assertEqual(resolve_kit_root(environ={}), KIT_ROOT)
+        self.assertEqual(resolve_kit_root(environ={KIT_DIR_ENV: "  "}), KIT_ROOT)
+        self.assertEqual(resolve_kit_root(environ={KIT_DIR_ENV: "/opt/kit"}), Path("/opt/kit"))
+        self.assertEqual(resolve_kit_root("/srv/kit", {KIT_DIR_ENV: "/opt/kit"}), Path("/srv/kit"))
+        self.assertEqual(resolve_kit_root("", {KIT_DIR_ENV: "/opt/kit"}), Path("/opt/kit"))
+        self.assertEqual(resolve_kit_root("~/kit", {}), Path("~/kit").expanduser())
+        self.assertTrue(kit_available(KIT_ROOT))
+
+    def test_env_kit_dir_is_served(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            kit = root / "kit"
+            (kit / "css").mkdir(parents=True)
+            (kit / "css" / "cse-kit.css").write_text("/* synthetic kit */", encoding="utf-8")
+            self.assertTrue(kit_available(kit))
+            self.assertFalse(kit_available(root))
+            create_demo_session(root / "session")
+            previous = os.environ.get(KIT_DIR_ENV)
+            os.environ[KIT_DIR_ENV] = str(kit)
+            try:
+                server = make_server(LocalSession(root / "session"), port=0, quiet=True)
+            finally:
+                if previous is None:
+                    del os.environ[KIT_DIR_ENV]
+                else:
+                    os.environ[KIT_DIR_ENV] = previous
+            self.assertEqual(server.kit_root, kit.resolve())
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+                connection.request("GET", "/vendor/cse-kit/css/cse-kit.css")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), b"/* synthetic kit */")
+                connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
+            explicit = make_server(LocalSession(root / "session"), port=0, quiet=True, kit_root=root)
+            self.addCleanup(explicit.server_close)
+            self.assertEqual(explicit.kit_root, root.resolve())
 
 
 if __name__ == "__main__":
